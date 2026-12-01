@@ -95,15 +95,17 @@ static void initUserDir() {
 	if (!userDir.empty())
 		return;
 
-	if (settings::devMode) {
-		userDir = systemDir;
+	// RACK_USER_DIR overrides the user directory, including development mode.
+	// make run sets this to a directory outside the source tree.
+	const char* envUser = getenv("RACK_USER_DIR");
+	if (envUser && envUser[0]) {
+		userDir = envUser;
+		system::createDirectories(userDir);
 		return;
 	}
 
-	// Environment variable overrides
-	const char* envUser = getenv("RACK_USER_DIR");
-	if (envUser) {
-		userDir = envUser;
+	if (settings::devMode) {
+		userDir = systemDir;
 		return;
 	}
 

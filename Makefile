@@ -114,13 +114,38 @@ dep:
 cleandep:
 	$(MAKE) -C dep clean
 
-run: $(STANDALONE_TARGET)
+# Development user data. `make run` creates this directory and does not delete it.
+ifeq ($(strip $(RACK_USER_DIR)),)
+ifeq ($(ARCH_MAC),1)
+RACK_USER_DIR := $(HOME)/Library/Application Support/Rack2-dev
+else ifeq ($(ARCH_WIN),1)
+RACK_USER_DIR := $(LOCALAPPDATA)/Rack2-dev
+else
+RACK_USER_DIR := $(HOME)/.local/share/Rack2-dev
+endif
+endif
+export RACK_USER_DIR
+
+.PHONY: prepare-user-dir
+prepare-user-dir:
+	mkdir -p "$(RACK_USER_DIR)/patches"
+	@if [ ! -e "$(RACK_USER_DIR)/settings.json" ] && [ -f settings.json ]; then cp settings.json "$(RACK_USER_DIR)/settings.json"; fi
+	@if [ -d plugins/Fundamental ] && [ ! -e "$(RACK_USER_DIR)/plugins/Fundamental" ]; then mkdir -p "$(RACK_USER_DIR)/plugins" && cp -R plugins/Fundamental "$(RACK_USER_DIR)/plugins/"; fi
+ifdef ARCH_MAC
+	ln -sfn "$(abspath .)" /tmp/Rack2
+endif
+
+run: $(STANDALONE_TARGET) prepare-user-dir
 	./$< -d
+
+# Restart ./Rack -d after a signal stop. A clean exit stops the loop.
+dev:
+	./scripts/dev-restart.sh
 
 runr: $(STANDALONE_TARGET)
 	./$<
 
-debug: $(STANDALONE_TARGET)
+debug: $(STANDALONE_TARGET) prepare-user-dir
 ifdef ARCH_MAC
 	lldb -- ./$< -d
 endif
@@ -320,4 +345,4 @@ cleandist:
 
 
 .DEFAULT_GOAL := all
-.PHONY: all dep run debug clean plugins dist sdk package lipo notarize
+.PHONY: all dep run dev debug clean plugins dist sdk package lipo notarize

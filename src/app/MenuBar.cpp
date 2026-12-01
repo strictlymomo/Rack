@@ -9,6 +9,7 @@
 #include <widget/OpaqueWidget.hpp>
 #include <ui/Button.hpp>
 #include <ui/MenuItem.hpp>
+#include <ui/MenuOverlay.hpp>
 #include <ui/MenuSeparator.hpp>
 #include <ui/SequentialLayout.hpp>
 #include <ui/Slider.hpp>
@@ -20,6 +21,7 @@
 #include <asset.hpp>
 #include <context.hpp>
 #include <settings.hpp>
+#include <string.hpp>
 #include <helpers.hpp>
 #include <system.hpp>
 #include <plugin.hpp>
@@ -989,6 +991,127 @@ struct LibraryButton : MenuButton {
 ////////////////////
 
 
+struct ModelApiWindow : widget::OpaqueWidget {
+	ui::TextField* urlField;
+	ui::TextField* modelField;
+	ui::TextField* keyField;
+	std::string originalUrl;
+	std::string originalModel;
+	std::string originalKey;
+
+	ModelApiWindow() {
+		settings::reloadIfDiskChanged();
+		box.size = math::Vec(560, 176);
+		const float margin = 12.f;
+
+		ui::Label* header = new ui::Label;
+		header->box.pos = math::Vec(margin, 10);
+		header->box.size = math::Vec(box.size.x - 2 * margin, 22);
+		header->fontSize = 18;
+		header->text = string::translate("MenuBar.help.apiSettings");
+		addChild(header);
+
+		urlField = new ui::TextField;
+		urlField->box.pos = math::Vec(margin, 40);
+		urlField->box.size.x = box.size.x - 2 * margin;
+		urlField->placeholder = string::translate("MenuBar.help.apiSettings.url");
+		urlField->text = settings::llmApiUrl;
+		originalUrl = urlField->text;
+		addChild(urlField);
+
+		modelField = new ui::TextField;
+		modelField->box.pos = math::Vec(margin, 72);
+		modelField->box.size.x = box.size.x - 2 * margin;
+		modelField->placeholder = string::translate("MenuBar.help.apiSettings.model");
+		modelField->text = settings::llmModel;
+		originalModel = modelField->text;
+		addChild(modelField);
+
+		keyField = new ui::PasswordField;
+		keyField->box.pos = math::Vec(margin, 104);
+		keyField->box.size.x = box.size.x - 2 * margin;
+		keyField->placeholder = string::translate("MenuBar.help.apiSettings.key");
+		keyField->text = settings::llmApiKey;
+		originalKey = keyField->text;
+		addChild(keyField);
+
+		urlField->nextField = modelField;
+		modelField->prevField = urlField;
+		modelField->nextField = keyField;
+		keyField->prevField = modelField;
+
+		struct SaveButton : ui::Button {
+			ModelApiWindow* window;
+			void onAction(const ActionEvent& e) override {
+				if (!window->saveSettings())
+					return;
+				window->getParent()->requestDelete();
+			}
+		};
+		SaveButton* saveButton = new SaveButton;
+		saveButton->window = this;
+		saveButton->box.pos = math::Vec(margin, 140);
+		saveButton->box.size.x = 100;
+		saveButton->text = string::translate("MenuBar.help.apiSettings.save");
+		addChild(saveButton);
+
+		struct CloseButton : ui::Button {
+			ModelApiWindow* window;
+			void onAction(const ActionEvent& e) override {
+				window->getParent()->requestDelete();
+			}
+		};
+		CloseButton* closeButton = new CloseButton;
+		closeButton->window = this;
+		closeButton->box.pos = math::Vec(124, 140);
+		closeButton->box.size.x = 100;
+		closeButton->text = string::translate("MenuBar.help.apiSettings.close");
+		addChild(closeButton);
+	}
+
+	bool saveSettings() {
+		std::string url = string::trim(urlField->text);
+		std::string model = string::trim(modelField->text);
+		std::string key = keyField->text;
+		// Load a newer file first so unchanged fields keep the values on disk.
+		if (!settings::reloadIfDiskChanged())
+			return false;
+		if (url != string::trim(originalUrl)) {
+			settings::llmApiUrl = url;
+			if (settings::llmApiUrl.empty())
+				settings::llmApiUrl = "https://api.openai.com/v1/chat/completions";
+		}
+		if (model != string::trim(originalModel)) {
+			settings::llmModel = model;
+			if (settings::llmModel.empty())
+				settings::llmModel = "gpt-4o-mini";
+		}
+		if (key != originalKey)
+			settings::llmApiKey = key;
+		settings::saveUser();
+		return true;
+	}
+
+	void step() override {
+		OpaqueWidget::step();
+		box.pos = parent->box.size.minus(box.size).div(2).round();
+	}
+
+	void draw(const DrawArgs& args) override {
+		bndMenuBackground(args.vg, 0.0, 0.0, box.size.x, box.size.y, 0);
+		Widget::draw(args);
+	}
+};
+
+
+static widget::Widget* modelApiWindowCreate() {
+	ui::MenuOverlay* overlay = new ui::MenuOverlay;
+	overlay->bgColor = nvgRGBAf(0, 0, 0, 0.33);
+	overlay->addChild(new ModelApiWindow);
+	return overlay;
+}
+
+
 struct HelpButton : MenuButton {
 	NotificationIcon* notification;
 
@@ -1001,6 +1124,12 @@ struct HelpButton : MenuButton {
 		ui::Menu* menu = createMenu();
 		menu->cornerFlags = BND_CORNER_TOP;
 		menu->box.pos = getAbsoluteOffset(math::Vec(0, box.size.y));
+
+		menu->addChild(createMenuItem(string::translate("MenuBar.help.apiSettings"), "", [=]() {
+			APP->scene->addChild(modelApiWindowCreate());
+		}));
+
+		menu->addChild(new ui::MenuSeparator);
 
 		menu->addChild(createSubmenuItem("🌐 " + string::translate("MenuBar.help.language"), "", [=](ui::Menu* menu) {
 			appendLanguageMenu(menu);
@@ -1101,7 +1230,7 @@ struct InfoLabel : ui::Label {
 			text += "     ";
 		}
 
-		text += APP_NAME + " " + APP_EDITION_NAME + " " + APP_VERSION + " " + APP_OS_NAME + " " + APP_CPU_NAME;
+		text += "VCV Rack Momo " + APP_VERSION + " " + APP_OS_NAME + " " + APP_CPU_NAME;
 
 		Label::step();
 	}

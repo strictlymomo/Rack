@@ -89,6 +89,7 @@ Directly including Rack headers other than rack.hpp in your plugin is unsupporte
 #include <app/SvgSwitch.hpp>
 #include <app/SvgScrew.hpp>
 #include <app/ModuleWidget.hpp>
+#include <app/AnalysisContext.hpp>
 #include <app/SvgSlider.hpp>
 #include <app/SvgButton.hpp>
 

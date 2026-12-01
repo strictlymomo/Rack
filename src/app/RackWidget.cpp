@@ -17,6 +17,7 @@
 #include <asset.hpp>
 #include <patch.hpp>
 #include <helpers.hpp>
+#include <app/AnalysisContext.hpp>
 
 
 namespace rack {
@@ -1380,6 +1381,8 @@ void RackWidget::setSelectionPosNearest(math::Vec delta) {
 void RackWidget::appendSelectionContextMenu(ui::Menu* menu) {
 	int n = getSelected().size();
 	menu->addChild(createMenuLabel(n == 1 ? string::translate("RackWidget.selectedOne") : string::f(string::translate("RackWidget.selectedMany"), n)));
+	// Right-click on a selected module opens this menu, not the module menu.
+	appendAnalysisContextMenu(menu, NULL);
 
 	// Enable alwaysConsume of menu items if the number of selected modules changes
 

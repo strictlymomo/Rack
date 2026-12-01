@@ -69,6 +69,9 @@ bool showTipsOnLaunch = true;
 int tipIndex = -1;
 BrowserSort browserSort = BROWSER_SORT_UPDATED;
 float browserZoom = -1.f;
+std::string llmApiUrl = "https://api.openai.com/v1/chat/completions";
+std::string llmApiKey;
+std::string llmModel = "gpt-4o-mini";
 json_t* pluginSettingsJ = NULL;
 std::map<std::string, std::map<std::string, ModuleInfo>> moduleInfos;
 std::map<std::string, PluginWhitelist> moduleWhitelist;
@@ -234,6 +237,10 @@ json_t* toJson() {
 	json_object_set_new(rootJ, "browserSort", json_integer((int) browserSort));
 
 	json_object_set_new(rootJ, "browserZoom", json_real(browserZoom));
+
+	json_object_set_new(rootJ, "llmApiUrl", json_stringn(llmApiUrl.c_str(), llmApiUrl.size()));
+	json_object_set_new(rootJ, "llmApiKey", json_stringn(llmApiKey.c_str(), llmApiKey.size()));
+	json_object_set_new(rootJ, "llmModel", json_stringn(llmModel.c_str(), llmModel.size()));
 
 	// Merge pluginSettings instead of replace so plugins that fail to load don't cause their settings to be deleted.
 	if (!pluginSettingsJ)
@@ -517,6 +524,22 @@ void fromJson(json_t* rootJ) {
 	if (browserZoomJ)
 		browserZoom = json_number_value(browserZoomJ);
 
+	json_t* llmApiUrlJ = json_object_get(rootJ, "llmApiUrl");
+	if (json_is_string(llmApiUrlJ))
+		llmApiUrl = json_string_value(llmApiUrlJ);
+	if (llmApiUrl.empty())
+		llmApiUrl = "https://api.openai.com/v1/chat/completions";
+
+	json_t* llmApiKeyJ = json_object_get(rootJ, "llmApiKey");
+	if (json_is_string(llmApiKeyJ))
+		llmApiKey = json_string_value(llmApiKeyJ);
+
+	json_t* llmModelJ = json_object_get(rootJ, "llmModel");
+	if (json_is_string(llmModelJ))
+		llmModel = json_string_value(llmModelJ);
+	if (llmModel.empty())
+		llmModel = "gpt-4o-mini";
+
 	// Delete previous pluginSettings object
 	if (pluginSettingsJ) {
 		json_decref(pluginSettingsJ);
@@ -581,43 +604,263 @@ void fromJson(json_t* rootJ) {
 	}
 }
 
-void save(std::string path) {
-	if (path.empty())
-		path = settingsPath;
+// Dev mode records the settings file at load.
+// An automatic save must not replace that file when the bytes change later.
+static const uint64_t SETTINGS_DISK_DIGEST_OFFSET = 14695981039346656037ull;
+static const uint64_t SETTINGS_DISK_DIGEST_PRIME = 1099511628211ull;
+
+struct SettingsDiskStamp {
+	bool present = false;
+	uint64_t size = 0;
+	uint64_t digest = 0;
+};
+
+static SettingsDiskStamp settingsDiskStamp;
+static bool settingsDiskStampValid = false;
+static bool settingsDiskTrack = true;
+
+
+static void digestAppend(uint64_t& digest, const unsigned char* data, size_t size) {
+	for (size_t i = 0; i < size; i++) {
+		digest ^= (uint64_t) data[i];
+		digest *= SETTINGS_DISK_DIGEST_PRIME;
+	}
+}
+
+
+static uint64_t digestBytes(const unsigned char* data, size_t size) {
+	uint64_t digest = SETTINGS_DISK_DIGEST_OFFSET;
+	digestAppend(digest, data, size);
+	return digest;
+}
+
+
+static bool readSettingsDiskStamp(const std::string& path, SettingsDiskStamp& stamp) {
+	stamp = SettingsDiskStamp();
+	FILE* file = std::fopen(path.c_str(), "rb");
+	if (!file)
+		return true;
+
+	uint64_t digest = SETTINGS_DISK_DIGEST_OFFSET;
+	uint64_t size = 0;
+	unsigned char buffer[8192];
+	bool error = false;
+	while (true) {
+		size_t got = std::fread(buffer, 1, sizeof(buffer), file);
+		if (got > 0) {
+			size += (uint64_t) got;
+			digestAppend(digest, buffer, got);
+		}
+		if (got < sizeof(buffer)) {
+			if (std::ferror(file))
+				error = true;
+			break;
+		}
+	}
+	std::memset(buffer, 0, sizeof(buffer));
+	std::fclose(file);
+	if (error)
+		return false;
+
+	stamp.present = true;
+	stamp.size = size;
+	stamp.digest = digest;
+	return true;
+}
+
+
+static bool sameSettingsDiskStamp(const SettingsDiskStamp& a, const SettingsDiskStamp& b) {
+	if (a.present != b.present)
+		return false;
+	if (!a.present)
+		return true;
+	return a.size == b.size && a.digest == b.digest;
+}
+
+
+static void rememberSettingsDisk(const std::string& path) {
+	if (path != settingsPath)
+		return;
+	SettingsDiskStamp stamp;
+	if (!readSettingsDiskStamp(path, stamp))
+		return;
+	settingsDiskStamp = stamp;
+	settingsDiskStampValid = true;
+}
+
+
+static bool settingsDiskChanged(const std::string& path) {
+	if (!devMode || path != settingsPath || !settingsDiskStampValid)
+		return false;
+	SettingsDiskStamp current;
+	if (!readSettingsDiskStamp(path, current))
+		return true;
+	return !sameSettingsDiskStamp(current, settingsDiskStamp);
+}
+
+
+struct SettingsDiskTrackGuard {
+	bool previous;
+
+	SettingsDiskTrackGuard()
+		: previous(settingsDiskTrack) {
+		settingsDiskTrack = false;
+	}
+
+	~SettingsDiskTrackGuard() {
+		settingsDiskTrack = previous;
+	}
+};
+
+
+static bool writeSettings(const std::string& path, bool userInitiated) {
+	if (!userInitiated && settingsDiskChanged(path)) {
+		INFO("The settings file changed on disk after load. The save does not replace the file.");
+		return false;
+	}
 
 	INFO("Saving settings %s", path.c_str());
 	json_t* rootJ = toJson();
 	if (!rootJ)
-		return;
+		return false;
 	DEFER({json_decref(rootJ);});
 
 	std::string tmpPath = path + ".tmp";
 	FILE* file = std::fopen(tmpPath.c_str(), "w");
 	if (!file)
-		return;
+		return false;
 
-	json_dumpf(rootJ, file, JSON_INDENT(2));
+	int dumpError = json_dumpf(rootJ, file, JSON_INDENT(2));
 	std::fclose(file);
-	system::rename(tmpPath, path);
+	if (dumpError != 0) {
+		system::remove(tmpPath);
+		return false;
+	}
+
+	SettingsDiskStamp written;
+	if (!readSettingsDiskStamp(tmpPath, written) || !written.present) {
+		system::remove(tmpPath);
+		return false;
+	}
+
+	if (!userInitiated && settingsDiskChanged(path)) {
+		system::remove(tmpPath);
+		INFO("The settings file changed on disk after load. The save does not replace the file.");
+		return false;
+	}
+
+	if (!system::rename(tmpPath, path)) {
+		system::remove(tmpPath);
+		return false;
+	}
+
+	if (path == settingsPath) {
+		settingsDiskStamp = written;
+		settingsDiskStampValid = true;
+	}
+	return true;
 }
+
+
+void save(std::string path) {
+	if (path.empty())
+		path = settingsPath;
+	writeSettings(path, false);
+}
+
+
+void saveUser(std::string path) {
+	if (path.empty())
+		path = settingsPath;
+	writeSettings(path, true);
+}
+
 
 void load(std::string path) {
 	if (path.empty())
 		path = settingsPath;
 
+	const bool track = settingsDiskTrack && path == settingsPath;
+
 	INFO("Loading settings %s", path.c_str());
-	FILE* file = std::fopen(path.c_str(), "r");
-	if (!file)
+	FILE* file = std::fopen(path.c_str(), "rb");
+	if (!file) {
+		if (track && !settingsDiskStampValid)
+			rememberSettingsDisk(path);
 		return;
+	}
 	DEFER({std::fclose(file);});
 
-	json_error_t error;
-	json_t* rootJ = json_loadf(file, 0, &error);
-	if (!rootJ)
-		throw Exception("Settings file has invalid JSON at %d:%d %s", error.line, error.column, error.text);
+	// Hash the bytes that are parsed. A second read can see a newer file.
+	std::string text;
+	unsigned char buffer[8192];
+	bool error = false;
+	while (true) {
+		size_t got = std::fread(buffer, 1, sizeof(buffer), file);
+		if (got > 0)
+			text.append(reinterpret_cast<const char*>(buffer), got);
+		if (got < sizeof(buffer)) {
+			if (std::ferror(file))
+				error = true;
+			break;
+		}
+	}
+	std::memset(buffer, 0, sizeof(buffer));
+	if (error) {
+		text.assign(text.size(), '\0');
+		text.clear();
+		throw Exception("Settings file could not be read");
+	}
+
+	json_error_t jsonError;
+	json_t* rootJ = json_loadb(text.data(), text.size(), 0, &jsonError);
+	if (!rootJ) {
+		text.assign(text.size(), '\0');
+		text.clear();
+		throw Exception("Settings file has invalid JSON at %d:%d", jsonError.line, jsonError.column);
+	}
 	DEFER({json_decref(rootJ);});
 
 	fromJson(rootJ);
+	if (track) {
+		settingsDiskStamp.present = true;
+		settingsDiskStamp.size = (uint64_t) text.size();
+		settingsDiskStamp.digest = digestBytes(reinterpret_cast<const unsigned char*>(text.data()), text.size());
+		settingsDiskStampValid = true;
+	}
+	text.assign(text.size(), '\0');
+	text.clear();
+}
+
+
+bool reloadIfDiskChanged() {
+	if (!devMode || !settingsDiskStampValid)
+		return true;
+
+	SettingsDiskStamp current;
+	if (!readSettingsDiskStamp(settingsPath, current))
+		return false;
+	if (sameSettingsDiskStamp(current, settingsDiskStamp))
+		return true;
+	// A missing file is not replaced here. A user save can write a new file.
+	if (!current.present)
+		return true;
+
+	try {
+		SettingsDiskTrackGuard guard;
+		load(settingsPath);
+	}
+	catch (Exception&) {
+		INFO("The settings file changed on disk and the JSON is not valid. The save does not replace the file.");
+		return false;
+	}
+
+	SettingsDiskStamp after;
+	if (!readSettingsDiskStamp(settingsPath, after))
+		return false;
+	if (!sameSettingsDiskStamp(after, current))
+		return false;
+	return true;
 }
 
 

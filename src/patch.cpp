@@ -23,6 +23,9 @@ namespace patch {
 static const char PATCH_FILTERS[] = "VCV Rack patch (.vcv):vcv";
 
 
+static void appendMomoModules();
+
+
 struct Manager::Internal {
 };
 
@@ -334,6 +337,7 @@ void Manager::loadTemplate() {
 
 			clear();
 			clearAutosave();
+			appendMomoModules();
 		}
 	}
 
@@ -466,6 +470,101 @@ void Manager::disconnectDialog() {
 }
 
 
+static bool momoModulePresent(const std::string& modelSlug) {
+	if (!APP->engine)
+		return false;
+	for (int64_t id : APP->engine->getModuleIds()) {
+		engine::Module* module = APP->engine->getModule(id);
+		if (!module || !module->model || !module->model->plugin)
+			continue;
+		if (module->model->plugin->slug == "MomoIndustries" && module->model->slug == modelSlug)
+			return true;
+	}
+	return false;
+}
+
+
+static math::Vec momoAppendGridPos() {
+	float right = 0.f;
+	float top = 0.f;
+	bool any = false;
+	for (app::ModuleWidget* mw : APP->scene->rack->getModules()) {
+		math::Rect grid = mw->getGridBox();
+		float edge = grid.pos.x + grid.size.x;
+		if (!any || edge > right)
+			right = edge;
+		if (!any || grid.pos.y < top)
+			top = grid.pos.y;
+		any = true;
+	}
+	if (!any)
+		return math::Vec(0, 0);
+	return math::Vec(right + 1.f, top);
+}
+
+
+static void momoPlaceModule(app::ModuleWidget* mw, math::Vec gridPos) {
+	math::Vec pixel = gridPos * app::RACK_GRID_SIZE + app::RACK_OFFSET;
+	math::Rect want(pixel, mw->box.size);
+	bool free = true;
+	for (app::ModuleWidget* other : APP->scene->rack->getModules()) {
+		if (want.intersects(other->box)) {
+			free = false;
+			break;
+		}
+	}
+	if (free)
+		mw->setGridPosition(gridPos);
+	else
+		APP->scene->rack->setModulePosNearest(mw, pixel);
+}
+
+
+static void appendMomoModule(history::ComplexAction* action, const char* modelSlug) {
+	if (momoModulePresent(modelSlug))
+		return;
+
+	plugin::Model* model = plugin::getModel("MomoIndustries", modelSlug);
+	if (!model) {
+		WARN("Cannot add Momo Industries module %s.", modelSlug);
+		return;
+	}
+
+	try {
+		INFO("Creating module %s", model->getFullName().c_str());
+		engine::Module* module = model->createModule();
+		APP->engine->addModule(module);
+
+		INFO("Creating module widget %s", model->getFullName().c_str());
+		app::ModuleWidget* mw = model->createModuleWidget(module);
+		momoPlaceModule(mw, momoAppendGridPos());
+		APP->scene->rack->addModule(mw);
+
+		history::ModuleAdd* add = new history::ModuleAdd;
+		add->setModule(mw);
+		action->push(add);
+	}
+	catch (Exception& e) {
+		WARN("Cannot add Momo Industries module %s: %s", modelSlug, e.what());
+	}
+}
+
+
+static void appendMomoModules() {
+	if (!APP->scene || !APP->scene->rack || !APP->engine || !APP->history)
+		return;
+
+	history::ComplexAction* action = new history::ComplexAction;
+	action->name = "add module";
+	appendMomoModule(action, "StudioEngineer");
+	appendMomoModule(action, "CableList");
+	if (action->isEmpty())
+		delete action;
+	else
+		APP->history->push(action);
+}
+
+
 json_t* Manager::toJson() {
 	// root
 	json_t* rootJ = json_object();
@@ -558,6 +657,9 @@ void Manager::fromJson(json_t* rootJ) {
 	}
 	// At this point, ModuleWidgets and CableWidgets should own all Modules and Cables.
 	// TODO Assert this
+
+	// Keep both Momo Industries modules in memory. Do not write the patch file here.
+	appendMomoModules();
 }
 
 

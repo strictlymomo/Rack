@@ -17,6 +17,7 @@
 #include <history.hpp>
 #include <string.hpp>
 #include <componentlibrary.hpp>
+#include <app/AnalysisContext.hpp>
 
 
 namespace rack {
@@ -1001,6 +1002,7 @@ void ModuleWidget::createContextMenu() {
 	// Brand and module name
 	menu->addChild(createMenuLabel(model->name));
 	menu->addChild(createMenuLabel(model->plugin->brand));
+	appendAnalysisContextMenu(menu, this);
 
 	// Info
 	menu->addChild(createSubmenuItem(string::translate("ModuleWidget.info"), "", [=](ui::Menu* menu) {

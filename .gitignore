@@ -18,12 +18,19 @@
 /dist
 
 # Rack folders
-/plugins
+# Ignore other plugins in this tree. Keep the Studio Engineer source.
+/plugins/*
+!/plugins/MomoIndustries/
+/plugins/MomoIndustries/build/
+/plugins/MomoIndustries/dist/
 /disabledplugins
 /patches
 /presets
 /licenses
 /autosave
+/autosave-safe
+/autosave-*.vcv
 /settings.json
+/log.txt
 /screenshots
 /selections

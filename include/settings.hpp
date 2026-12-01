@@ -103,6 +103,12 @@ enum BrowserSort {
 };
 extern BrowserSort browserSort;
 extern float browserZoom;
+/** OpenAI-compatible chat completion URL for patch analysis. */
+extern std::string llmApiUrl;
+/** Bearer token for the patch analysis request. Empty for a local server. */
+extern std::string llmApiKey;
+/** Model name sent with the patch analysis request. */
+extern std::string llmModel;
 extern json_t* pluginSettingsJ;
 
 struct ModuleInfo {
@@ -135,7 +141,19 @@ PRIVATE void init();
 PRIVATE void destroy();
 PRIVATE json_t* toJson();
 PRIVATE void fromJson(json_t* rootJ);
+/** Saves settings.
+In dev mode, an automatic save does not replace the file when the file changed after load.
+*/
 PRIVATE void save(std::string path = "");
+/** Saves settings from a user action such as Help → API settings.
+Dev mode writes this save when the file changed after load.
+*/
+PRIVATE void saveUser(std::string path = "");
+/** In dev mode, loads the settings file when it changed after the last load or save.
+This does not write the file.
+Returns false when the file changed and could not be read.
+*/
+PRIVATE bool reloadIfDiskChanged();
 PRIVATE void load(std::string path = "");
 
 

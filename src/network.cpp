@@ -83,6 +83,64 @@ void destroy() {
 }
 
 
+std::string request(Method method, const std::string& url, const std::string& body, const std::map<std::string, std::string>& headers, long timeoutSec, long* httpStatus, std::string* error) {
+	CURL* curl = createCurl();
+	curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+	if (timeoutSec > 0)
+		curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeoutSec);
+
+	if (method == METHOD_POST) {
+		curl_easy_setopt(curl, CURLOPT_POST, true);
+	}
+	else if (method == METHOD_PUT) {
+		curl_easy_setopt(curl, CURLOPT_UPLOAD, true);
+	}
+	else if (method == METHOD_DELETE) {
+		curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
+	}
+
+	struct curl_slist* headerList = NULL;
+	for (const auto& pair : headers) {
+		std::string line = pair.first + ": " + pair.second;
+		headerList = curl_slist_append(headerList, line.c_str());
+	}
+	if (headerList)
+		curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headerList);
+
+	if (!body.empty()) {
+		curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
+		curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long) body.size());
+	}
+
+	std::string resText;
+	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeStringCallback);
+	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resText);
+
+	INFO("Requesting %s %s", methodNames[method].c_str(), url.c_str());
+	CURLcode res = curl_easy_perform(curl);
+
+	long code = 0;
+	curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+	if (httpStatus)
+		*httpStatus = code;
+
+	curl_easy_cleanup(curl);
+	curl_slist_free_all(headerList);
+
+	if (res != CURLE_OK) {
+		std::string message = curl_easy_strerror(res);
+		WARN("Could not request %s: %s", url.c_str(), message.c_str());
+		if (error)
+			*error = message;
+		return "";
+	}
+
+	if (error)
+		error->clear();
+	return resText;
+}
+
+
 json_t* requestJson(Method method, const std::string& url, json_t* dataJ, const CookieMap& cookies) {
 	std::string urlS = url;
 	CURL* curl = createCurl();

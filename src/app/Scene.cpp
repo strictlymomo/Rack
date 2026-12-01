@@ -13,6 +13,7 @@
 #include <settings.hpp>
 #include <patch.hpp>
 #include <asset.hpp>
+#include <app/AnalysisContext.hpp>
 
 
 namespace rack {
@@ -255,6 +256,12 @@ void Scene::onHoverKey(const HoverKeyEvent& e) {
 		}
 		if (e.isKeyCommand(GLFW_KEY_A, RACK_MOD_CTRL | GLFW_MOD_SHIFT)) {
 			rack->deselectAll();
+			e.consume(this);
+		}
+		// Command+A selects all modules. Command+Shift+A clears the selection.
+		// Command+Option+A (Ctrl+Alt+A) sets the analysis context.
+		if (e.isKeyCommand(analysisContextKey(), analysisContextMods())) {
+			setAnalysisContextFromSelection();
 			e.consume(this);
 		}
 		if (e.isKeyCommand(GLFW_KEY_C, RACK_MOD_CTRL)) {
