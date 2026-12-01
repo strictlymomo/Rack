@@ -16,15 +16,23 @@ using namespace rack;
 
 
 static const float PANEL_W = 36.f * RACK_GRID_WIDTH;
+// Browser preview and screenshots have no module, so they keep this height.
+static const int PANEL_ROWS = 3;
+static const float ROW_DRAG_H = 8.f;
+static const float ICON_HIT = 24.f;
 static const int MAX_ACTIONS = 8;
 static const size_t MAX_SNAPSHOT_CHARS = 30000;
 static const char* DEFAULT_API_URL = "https://api.openai.com/v1/chat/completions";
 static const char* DEFAULT_MODEL = "gpt-4o-mini";
 
 
-// Notes module text: ShareTechMono, 12 px, RGB 255 215 20.
+// Share Tech Mono, 12 px. One size for the chain hierarchy.
+// Title is near white. Detail is mid gray. Secondary text is dimmer gray.
 static const float NOTES_FONT_SIZE = 12.f;
-static const NVGcolor NOTES_FG = nvgRGB(0xff, 0xd7, 0x14);
+static const NVGcolor TEXT_TITLE = nvgRGB(0xf4, 0xf4, 0xf5);
+static const NVGcolor TEXT_DETAIL = nvgRGB(0xa1, 0xa1, 0xaa);
+static const NVGcolor TEXT_MUTED = nvgRGB(0x71, 0x71, 0x7a);
+static const NVGcolor TEXT_FAIL = nvgRGB(0xc4, 0x7a, 0x7a);
 static const NVGcolor NOTES_BG = nvgRGB(0x00, 0x00, 0x00);
 static const float HEADER_H = 26.f;
 static const float PROMPT_H = 26.f;
@@ -155,9 +163,9 @@ static std::string portName(engine::Module* module, bool input, int portId) {
 	if (!module)
 		return "?";
 	const std::vector<engine::PortInfo*>& infos = input ? module->inputInfos : module->outputInfos;
-	if (portId >= 0 && portId < (int) infos.size() && infos[portId] && !infos[portId]->name.empty())
-		return infos[portId]->name;
-	return string::f("%d", portId + 1);
+	if (portId >= 0 && portId < (int) infos.size() && infos[portId])
+		return infos[portId]->getName();
+	return string::f("id %d", portId);
 }
 
 
@@ -309,6 +317,9 @@ static std::string signalMermaid(const std::vector<int64_t>& contextIds, const s
 }
 
 
+static void collectPlugins(std::vector<plugin::Plugin*>& plugins);
+
+
 static std::string describeSnapshot(const std::vector<int64_t>& contextIds) {
 	if (!APP->engine || !APP->scene || !APP->scene->rack)
 		return "The rack is not available.";
@@ -381,7 +392,10 @@ static std::string describeSnapshot(const std::vector<int64_t>& contextIds) {
 
 		int hp = (int) std::round((widget->box.pos.x - left) / RACK_GRID_WIDTH);
 		int row = (int) std::round(widget->box.pos.y / RACK_GRID_HEIGHT);
-		text += string::f("\nModule id %lld: %s\n", (long long) module->id, moduleTitle(module).c_str());
+		text += string::f("\nModule id %lld.\n", (long long) module->id);
+		text += "Name: " + moduleTitle(module) + ".\n";
+		if (module->model->plugin)
+			text += string::f("Plugin %s, slug %s.\n", module->model->plugin->slug.c_str(), module->model->slug.c_str());
 		text += string::f("Row %d, %d HP from the left.\n", row + 1, hp);
 		if (inContext)
 			text += "This module is in the context.\n";
@@ -389,51 +403,63 @@ static std::string describeSnapshot(const std::vector<int64_t>& contextIds) {
 			text += "This module is outside the context.\n";
 		text += module->isBypassed() ? "Bypass: on.\n" : "Bypass: off.\n";
 
-		if (!inContext)
-			continue;
-
-		text += "Outputs:";
+		auto quoteName = [](std::string name) {
+			std::string out;
+			for (char c : name) {
+				if (c == '"' || c == '\n' || c == '\r')
+					out.push_back(' ');
+				else
+					out.push_back(c);
+			}
+			return out;
+		};
+		text += "Output ports. Copy the id or the name.\n";
 		if (module->outputInfos.empty()) {
-			text += " none.\n";
+			text += "None.\n";
 		}
 		else {
 			for (int i = 0; i < (int) module->outputInfos.size(); i++)
-				text += " " + portName(module, false, i) + ".";
-			text += "\n";
+				text += string::f("id %d \"%s\"\n", i, quoteName(portName(module, false, i)).c_str());
 		}
-		text += "Inputs:";
+		text += "Input ports. Copy the id or the name.\n";
 		if (module->inputInfos.empty()) {
-			text += " none.\n";
+			text += "None.\n";
 		}
 		else {
 			for (int i = 0; i < (int) module->inputInfos.size(); i++)
-				text += " " + portName(module, true, i) + ".";
-			text += "\n";
+				text += string::f("id %d \"%s\"\n", i, quoteName(portName(module, true, i)).c_str());
 		}
 
-		bool wroteDiff = false;
-		int listed = 0;
+		text += "Parameters. Copy the id or the label.\n";
+		std::vector<engine::ParamQuantity*> params;
 		for (engine::ParamQuantity* pq : module->paramQuantities) {
-			if (!pq)
-				continue;
-			std::string label = pq->getLabel();
-			if (label.empty())
-				label = string::f("#%d", pq->paramId + 1);
-			float range = std::fabs(pq->getMaxValue() - pq->getMinValue());
-			float tolerance = std::max(1e-5f, range * 1e-5f);
-			bool differs = std::fabs(pq->getValue() - pq->getDefaultValue()) > tolerance;
-			if (!differs && listed > 40)
-				continue;
-			text += label + ": " + pq->getDisplayValueString() + pq->getUnit();
-			if (differs)
-				text += ". This value differs from the default.";
-			text += "\n";
-			if (differs)
-				wroteDiff = true;
-			listed++;
+			if (pq)
+				params.push_back(pq);
 		}
-		if (!wroteDiff)
-			text += "Parameters that differ from the default: none.\n";
+		std::stable_sort(params.begin(), params.end(), [](engine::ParamQuantity* a, engine::ParamQuantity* b) {
+			float aRange = std::fabs(a->getMaxValue() - a->getMinValue());
+			float bRange = std::fabs(b->getMaxValue() - b->getMinValue());
+			bool aDiff = std::fabs(a->getValue() - a->getDefaultValue()) > std::max(1e-5f, aRange * 1e-5f);
+			bool bDiff = std::fabs(b->getValue() - b->getDefaultValue()) > std::max(1e-5f, bRange * 1e-5f);
+			return aDiff && !bDiff;
+		});
+		if (params.empty()) {
+			text += "None.\n";
+		}
+		else {
+			int listed = 0;
+			for (engine::ParamQuantity* pq : params) {
+				if (listed >= 48) {
+					text += "The parameter list is truncated.\n";
+					break;
+				}
+				std::string label = pq->getLabel();
+				if (label.empty())
+					label = string::f("#%d", pq->paramId + 1);
+				text += string::f("id %d \"%s\" %s%s\n", pq->paramId, quoteName(label).c_str(), pq->getDisplayValueString().c_str(), pq->getUnit().c_str());
+				listed++;
+			}
+		}
 	}
 
 	text += "\nCables:\n";
@@ -450,39 +476,42 @@ static std::string describeSnapshot(const std::vector<int64_t>& contextIds) {
 			std::string voltage = "no voltage";
 			if (cable->outputId >= 0 && cable->outputId < (int) cable->outputModule->outputs.size())
 				voltage = voltageText(cable->outputModule->outputs[cable->outputId]);
-			text += moduleLabel(cable->outputModule) + " " + portName(cable->outputModule, false, cable->outputId);
-			text += " output -> ";
-			text += moduleLabel(cable->inputModule) + " " + portName(cable->inputModule, true, cable->inputId);
-			text += " input, " + voltage + "\n";
+			text += string::f("Module id %lld %s port id %d \"%s\" output -> module id %lld %s port id %d \"%s\" input, %s\n",
+				(long long) cable->outputModule->id,
+				moduleTitle(cable->outputModule).c_str(),
+				cable->outputId,
+				portName(cable->outputModule, false, cable->outputId).c_str(),
+				(long long) cable->inputModule->id,
+				moduleTitle(cable->inputModule).c_str(),
+				cable->inputId,
+				portName(cable->inputModule, true, cable->inputId).c_str(),
+				voltage.c_str());
 			shown++;
 		}
 	}
 
 	text += "\n" + signalMermaid(contextIds, std::vector<int64_t>()) + "\n";
 
-	text += "\nInstalled modules you can add:\n";
-	int catalog = 0;
-	const char* prefer[] = {"Fundamental", "Core"};
-	for (int p = 0; p < 2; p++) {
-		plugin::Plugin* plugin = plugin::getPlugin(prefer[p]);
-		if (!plugin)
-			continue;
+	std::string catalog = "\nInstalled modules you can add:\n";
+	std::vector<plugin::Plugin*> plugins;
+	collectPlugins(plugins);
+	bool catalogFull = false;
+	for (plugin::Plugin* plugin : plugins) {
+		if (!plugin || catalogFull)
+			break;
 		for (plugin::Model* model : plugin->models) {
 			if (!model || model->hidden)
 				continue;
-			text += string::f("Plugin %s, module %s, slug %s.\n", plugin->slug.c_str(), model->name.c_str(), model->slug.c_str());
-			if (++catalog >= 80) {
-				text += "The module list is truncated.\n";
-				p = 2;
+			std::string line = string::f("Plugin %s, name %s, slug %s.\n", plugin->slug.c_str(), model->name.c_str(), model->slug.c_str());
+			if (text.size() + catalog.size() + line.size() > MAX_SNAPSHOT_CHARS) {
+				catalog += "The module list is truncated.\n";
+				catalogFull = true;
 				break;
 			}
+			catalog += line;
 		}
 	}
-
-	if (text.size() > MAX_SNAPSHOT_CHARS) {
-		text.resize(MAX_SNAPSHOT_CHARS);
-		text += "\nThe snapshot is truncated.\n";
-	}
+	text += catalog;
 	return text;
 }
 
@@ -807,7 +836,7 @@ static std::string chatRequestBody(const std::string& model, const std::string& 
 	if (lowReasoning)
 		json_object_set_new(rootJ, "reasoning_effort", json_string("low"));
 	const char* limitField = completionTokens ? "max_completion_tokens" : "max_tokens";
-	int limit = completionTokens ? COMPLETION_TOKEN_BUDGET : (permute ? 900 : 1000);
+	int limit = completionTokens ? COMPLETION_TOKEN_BUDGET : (permute ? 1800 : 1000);
 	json_object_set_new(rootJ, limitField, json_integer(limit));
 
 	json_t* messagesJ = json_array();
@@ -946,9 +975,20 @@ static bool parseModuleRef(json_t* value, int64_t* id, bool* isNew) {
 		return false;
 	if (json_is_string(value)) {
 		std::string text = string::trim(json_string_value(value));
-		if (equalFold(text, "new")) {
+		std::string lower = string::lowercase(text);
+		if (lower == "new") {
 			*isNew = true;
+			*id = 0;
 			return true;
+		}
+		if (lower.size() > 3 && lower.compare(0, 3, "new") == 0) {
+			char* end = NULL;
+			long index = std::strtol(lower.c_str() + 3, &end, 10);
+			if (end && end != lower.c_str() + 3 && *end == '\0' && index >= 1) {
+				*isNew = true;
+				*id = (int64_t) index;
+				return true;
+			}
 		}
 		char* end = NULL;
 		long long number = std::strtoll(text.c_str(), &end, 10);
@@ -986,6 +1026,152 @@ static std::string extractJsonObject(const std::string& text) {
 }
 
 
+static std::string compactKey(std::string text) {
+	std::string out;
+	for (unsigned char c : string::lowercase(text)) {
+		if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+			out.push_back((char) c);
+	}
+	return out;
+}
+
+
+static bool droppedPortWord(const std::string& token) {
+	return token == "input" || token == "output" || token == "port" || token == "ports"
+		|| token == "cv" || token == "in" || token == "out" || token == "jack" || token == "jacks";
+}
+
+
+static std::string portKey(std::string text) {
+	text = string::lowercase(text);
+	std::string token;
+	std::vector<std::string> tokens;
+	auto flush = [&]() {
+		if (token.empty())
+			return;
+		if (!droppedPortWord(token))
+			tokens.push_back(token);
+		token.clear();
+	};
+	for (unsigned char c : text) {
+		if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+			token.push_back((char) c);
+		else
+			flush();
+	}
+	flush();
+	std::string out;
+	for (size_t i = 0; i < tokens.size(); i++) {
+		if (i)
+			out.push_back(' ');
+		out += tokens[i];
+	}
+	return out;
+}
+
+
+static int editDistance(const std::string& a, const std::string& b) {
+	size_t n = a.size();
+	size_t m = b.size();
+	if (n > 40 || m > 40)
+		return 99;
+	std::vector<int> prev(m + 1), cur(m + 1);
+	for (size_t j = 0; j <= m; j++)
+		prev[j] = (int) j;
+	for (size_t i = 1; i <= n; i++) {
+		cur[0] = (int) i;
+		for (size_t j = 1; j <= m; j++) {
+			int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+			cur[j] = std::min(std::min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost);
+		}
+		prev.swap(cur);
+	}
+	return prev[m];
+}
+
+
+static int portScore(const std::string& wantKey, const std::string& haveKey) {
+	if (wantKey.empty() || haveKey.empty())
+		return 0;
+	if (wantKey == haveKey)
+		return 100;
+	const std::string& shortK = wantKey.size() <= haveKey.size() ? wantKey : haveKey;
+	const std::string& longK = wantKey.size() <= haveKey.size() ? haveKey : wantKey;
+	if (shortK.size() >= 3 && longK.find(shortK) != std::string::npos)
+		return 80 + (int) std::min(shortK.size(), (size_t) 15);
+	std::string a = wantKey;
+	std::string b = haveKey;
+	a.erase(std::remove(a.begin(), a.end(), ' '), a.end());
+	b.erase(std::remove(b.begin(), b.end(), ' '), b.end());
+	int dist = editDistance(a, b);
+	int minLen = (int) std::min(a.size(), b.size());
+	if (dist == 1 && minLen >= 3)
+		return 70;
+	if (dist == 2 && minLen >= 5)
+		return 62;
+	return 0;
+}
+
+
+static bool parseIdToken(const std::string& label, int* id) {
+	std::string s = string::lowercase(string::trim(label));
+	if (s.size() > 3 && (s.compare(0, 3, "id ") == 0 || s.compare(0, 3, "id:") == 0))
+		s = string::trim(s.substr(3));
+	else if (!s.empty() && s[0] == '#')
+		s = string::trim(s.substr(1));
+	else if (s.size() > 5 && s.compare(0, 5, "port ") == 0)
+		s = string::trim(s.substr(5));
+	if (s.empty())
+		return false;
+	for (unsigned char c : s) {
+		if (c < '0' || c > '9')
+			return false;
+	}
+	*id = (int) std::strtol(s.c_str(), NULL, 10);
+	return true;
+}
+
+
+static std::string jsonTextValue(json_t* value) {
+	if (json_is_string(value))
+		return string::trim(json_string_value(value));
+	if (json_is_integer(value))
+		return string::f("%lld", (long long) json_integer_value(value));
+	if (json_is_real(value))
+		return string::f("%d", (int) std::llround(json_real_value(value)));
+	if (!json_is_object(value))
+		return "";
+	json_t* name = jsonPick(value, "name", "label", "port");
+	if (json_is_string(name) && string::trim(json_string_value(name)).size())
+		return string::trim(json_string_value(name));
+	json_t* id = json_object_get(value, "id");
+	if (!id)
+		id = json_object_get(value, "portId");
+	if (json_is_integer(id))
+		return string::f("%lld", (long long) json_integer_value(id));
+	if (json_is_string(id))
+		return string::trim(json_string_value(id));
+	return "";
+}
+
+
+static bool parseLeadingNumber(const std::string& text, float* number) {
+	std::string s = string::trim(text);
+	if (s.empty())
+		return false;
+	char* end = NULL;
+	float value = std::strtof(s.c_str(), &end);
+	if (!end || end == s.c_str())
+		return false;
+	*number = value;
+	return true;
+}
+
+
+// Port match: exact display name, then port id, then one near name.
+// A near name drops input, output, port, cv, in, out, and jack.
+// A unique prefix or a small edit distance can apply.
+// Two equal names do not apply.
 static int findPortId(engine::Module* module, bool input, const std::string& label) {
 	if (!module)
 		return -1;
@@ -996,22 +1182,31 @@ static int findPortId(engine::Module* module, bool input, const std::string& lab
 	for (int i = 0; i < (int) infos.size(); i++) {
 		if (!infos[i])
 			continue;
-		if (equalFold(infos[i]->name, want) || equalFold(infos[i]->getFullName(), want))
+		if (equalFold(infos[i]->getName(), want) || equalFold(infos[i]->name, want) || equalFold(infos[i]->getFullName(), want))
 			return i;
 	}
-	std::string digits = want;
-	if (!digits.empty() && digits[0] == '#')
-		digits = digits.substr(1);
-	if (digits.empty())
-		return -1;
-	char* end = NULL;
-	long number = std::strtol(digits.c_str(), &end, 10);
-	if (!end || *end != '\0')
-		return -1;
-	if (number >= 1 && number <= (long) infos.size())
-		return (int) number - 1;
-	if (number >= 0 && number < (long) infos.size())
-		return (int) number;
+	int id = -1;
+	if (parseIdToken(want, &id) && id >= 0 && id < (int) infos.size() && infos[id])
+		return id;
+	std::string wantKey = portKey(want);
+	int best = -1;
+	int bestScore = 0;
+	int second = 0;
+	for (int i = 0; i < (int) infos.size(); i++) {
+		if (!infos[i])
+			continue;
+		int score = std::max(portScore(wantKey, portKey(infos[i]->getName())), portScore(wantKey, portKey(infos[i]->name)));
+		if (score > bestScore) {
+			second = bestScore;
+			bestScore = score;
+			best = i;
+		}
+		else if (score > second) {
+			second = score;
+		}
+	}
+	if (bestScore >= 60 && bestScore - second >= 8)
+		return best;
 	return -1;
 }
 
@@ -1022,36 +1217,124 @@ static int findParamId(engine::Module* module, const std::string& label) {
 	std::string want = string::trim(label);
 	if (want.empty())
 		return -1;
+	int exact = -1;
+	int exactCount = 0;
+	std::string wantKey = compactKey(want);
+	int key = -1;
+	int keyCount = 0;
 	for (int i = 0; i < (int) module->paramQuantities.size(); i++) {
 		engine::ParamQuantity* pq = module->paramQuantities[i];
 		if (!pq)
 			continue;
-		if (equalFold(pq->getLabel(), want) || equalFold(pq->name, want))
-			return i;
+		if (equalFold(pq->getLabel(), want) || equalFold(pq->name, want)) {
+			exact = i;
+			exactCount++;
+		}
+		std::string nameKey = compactKey(pq->getLabel());
+		if (!wantKey.empty() && !nameKey.empty() && nameKey == wantKey) {
+			key = i;
+			keyCount++;
+		}
 	}
-	std::string digits = want;
-	if (!digits.empty() && digits[0] == '#')
-		digits = digits.substr(1);
-	char* end = NULL;
-	long number = std::strtol(digits.c_str(), &end, 10);
-	if (!end || end == digits.c_str() || *end != '\0')
-		return -1;
-	if (number >= 1 && number <= (long) module->paramQuantities.size())
-		return (int) number - 1;
+	if (exactCount == 1)
+		return exact;
+	if (exactCount > 1)
+		return -2;
+	int id = -1;
+	if (parseIdToken(want, &id) && id >= 0 && id < (int) module->paramQuantities.size() && module->paramQuantities[id])
+		return id;
+	if (keyCount == 1)
+		return key;
+	if (keyCount > 1)
+		return -2;
 	return -1;
 }
 
 
+static bool pluginMatches(plugin::Plugin* plugin, const std::string& slug, const std::string& key) {
+	if (!plugin)
+		return false;
+	if (equalFold(plugin->slug, slug) || equalFold(plugin->name, slug) || equalFold(plugin->brand, slug))
+		return true;
+	if (key.empty())
+		return false;
+	return compactKey(plugin->slug) == key || compactKey(plugin->name) == key || compactKey(plugin->brand) == key;
+}
+
+
 static plugin::Plugin* findPlugin(const std::string& slug) {
-	if (slug.empty())
+	std::string want = string::trim(slug);
+	if (want.empty())
 		return NULL;
-	plugin::Plugin* exact = plugin::getPlugin(slug);
+	plugin::Plugin* exact = plugin::getPlugin(want);
 	if (exact)
 		return exact;
+	std::string key = compactKey(want);
+	plugin::Plugin* found = NULL;
 	for (plugin::Plugin* plugin : plugin::plugins) {
-		if (plugin && equalFold(plugin->slug, slug))
-			return plugin;
+		if (!pluginMatches(plugin, want, key))
+			continue;
+		if (found)
+			return NULL;
+		found = plugin;
 	}
+	return found;
+}
+
+
+static void collectPlugins(std::vector<plugin::Plugin*>& plugins) {
+	plugin::Plugin* fundamental = plugin::getPlugin("Fundamental");
+	plugin::Plugin* core = plugin::getPlugin("Core");
+	if (fundamental)
+		plugins.push_back(fundamental);
+	if (core)
+		plugins.push_back(core);
+	for (plugin::Plugin* plugin : plugin::plugins) {
+		if (!plugin || plugin == fundamental || plugin == core)
+			continue;
+		plugins.push_back(plugin);
+	}
+}
+
+
+static bool modelMatchesExact(plugin::Model* model, const std::string& want) {
+	return model && (equalFold(model->slug, want) || equalFold(model->name, want));
+}
+
+
+static plugin::Model* findModelIn(const std::vector<plugin::Plugin*>& plugins, const std::string& want) {
+	for (plugin::Plugin* plugin : plugins) {
+		if (!plugin)
+			continue;
+		for (plugin::Model* model : plugin->models) {
+			if (modelMatchesExact(model, want))
+				return model;
+		}
+	}
+	std::string key = compactKey(want);
+	if (key.size() < 3)
+		return NULL;
+	plugin::Model* near = NULL;
+	int hits = 0;
+	for (plugin::Plugin* plugin : plugins) {
+		if (!plugin)
+			continue;
+		for (plugin::Model* model : plugin->models) {
+			if (!model || model->hidden)
+				continue;
+			std::string nameKey = compactKey(model->name);
+			std::string slugKey = compactKey(model->slug);
+			bool match = nameKey == key || slugKey == key;
+			if (!match && key.size() >= 4)
+				match = (!nameKey.empty() && nameKey.find(key) != std::string::npos) || (!slugKey.empty() && slugKey.find(key) != std::string::npos);
+			if (!match)
+				continue;
+			near = model;
+			hits++;
+		}
+	}
+	if (hits == 1)
+		return near;
 	return NULL;
 }
 
@@ -1060,72 +1343,92 @@ static plugin::Model* findInstalledModel(const std::string& pluginSlug, const st
 	std::string wantModel = string::trim(modelSlug);
 	if (wantModel.empty())
 		return NULL;
-	std::vector<plugin::Plugin*> plugins;
+	std::vector<plugin::Plugin*> all;
+	collectPlugins(all);
 	if (!string::trim(pluginSlug).empty()) {
 		plugin::Plugin* plugin = findPlugin(pluginSlug);
-		if (!plugin)
-			return NULL;
-		plugins.push_back(plugin);
-	}
-	else {
-		plugin::Plugin* fundamental = plugin::getPlugin("Fundamental");
-		plugin::Plugin* core = plugin::getPlugin("Core");
-		if (fundamental)
-			plugins.push_back(fundamental);
-		if (core)
-			plugins.push_back(core);
-		for (plugin::Plugin* plugin : plugin::plugins) {
-			if (!plugin)
-				continue;
-			if (plugin == fundamental || plugin == core)
-				continue;
-			plugins.push_back(plugin);
-		}
-	}
-	for (plugin::Plugin* plugin : plugins) {
-		for (plugin::Model* model : plugin->models) {
-			if (!model)
-				continue;
-			if (equalFold(model->slug, wantModel) || equalFold(model->name, wantModel))
+		if (plugin) {
+			std::vector<plugin::Plugin*> named;
+			named.push_back(plugin);
+			plugin::Model* model = findModelIn(named, wantModel);
+			if (model)
 				return model;
 		}
 	}
-	return NULL;
+	return findModelIn(all, wantModel);
 }
 
 
-static engine::Module* resolveModule(int64_t id, bool isNew, int64_t lastAddedId) {
-	if (isNew)
-		id = lastAddedId;
-	if (id < 0 || !APP->engine)
+static engine::Module* resolveModule(int64_t id, bool isNew, const std::vector<int64_t>& addedIds) {
+	if (!APP->engine)
+		return NULL;
+	if (isNew) {
+		if (addedIds.empty())
+			return NULL;
+		if (id <= 0)
+			return APP->engine->getModule(addedIds.back());
+		if (id > (int64_t) addedIds.size())
+			return NULL;
+		return APP->engine->getModule(addedIds[(size_t) id - 1]);
+	}
+	if (id < 0)
 		return NULL;
 	return APP->engine->getModule(id);
 }
 
 
-static Vec anchorPos(const std::vector<int64_t>& contextIds) {
-	ModuleWidget* anchor = NULL;
-	float right = 0.f;
+static bool moduleBoxHits(math::Rect box, ModuleWidget* ignore) {
+	if (!APP->scene || !APP->scene->rack)
+		return false;
+	for (ModuleWidget* widget : APP->scene->rack->getModules()) {
+		if (!widget || widget == ignore)
+			continue;
+		if (widget->box.intersects(box))
+			return true;
+	}
+	return false;
+}
+
+
+static math::Vec placeNearContext(ModuleWidget* widget, const std::vector<int64_t>& contextIds) {
+	if (!widget)
+		return RACK_OFFSET;
 	if (!APP->scene || !APP->scene->rack)
 		return RACK_OFFSET;
-	auto consider = [&](ModuleWidget* widget) {
-		if (!widget)
+	ModuleWidget* anchor = NULL;
+	auto consider = [&](ModuleWidget* other) {
+		if (!other)
 			return;
-		float edge = widget->box.pos.x + widget->box.size.x;
-		if (!anchor || edge > right) {
-			anchor = widget;
-			right = edge;
-		}
+		float edge = other->box.pos.x + other->box.size.x;
+		float anchorEdge = anchor ? anchor->box.pos.x + anchor->box.size.x : 0.f;
+		if (!anchor || edge > anchorEdge)
+			anchor = other;
 	};
-	for (int64_t id : contextIds)
-		consider(APP->scene->rack->getModule(id));
-	if (!anchor) {
-		for (ModuleWidget* widget : APP->scene->rack->getModules())
-			consider(widget);
+	bool sawContext = false;
+	for (int64_t id : contextIds) {
+		ModuleWidget* other = APP->scene->rack->getModule(id);
+		if (!other)
+			continue;
+		sawContext = true;
+		consider(other);
+	}
+	if (!sawContext) {
+		for (ModuleWidget* other : APP->scene->rack->getModules())
+			consider(other);
 	}
 	if (!anchor)
 		return RACK_OFFSET;
-	return Vec(right, anchor->box.pos.y);
+	float rawX = anchor->box.pos.x + anchor->box.size.x;
+	float x = std::round((rawX - RACK_OFFSET.x) / RACK_GRID_WIDTH) * RACK_GRID_WIDTH + RACK_OFFSET.x;
+	if (x < rawX - 0.5f)
+		x += RACK_GRID_WIDTH;
+	float y = std::round((anchor->box.pos.y - RACK_OFFSET.y) / RACK_GRID_HEIGHT) * RACK_GRID_HEIGHT + RACK_OFFSET.y;
+	for (int step = 0; step < 400; step++) {
+		math::Vec pos(x + step * RACK_GRID_WIDTH, y);
+		if (!moduleBoxHits(math::Rect(pos, widget->box.size), widget))
+			return pos;
+	}
+	return math::Vec(x, y);
 }
 
 
@@ -1133,27 +1436,128 @@ struct EditResult {
 	std::string text;
 	std::string summary;
 	std::string explanation;
+	std::string research;
+	std::string sameReason;
 	bool changed = false;
 	std::vector<ChainStep> steps;
 };
 
 
-static void pushFail(EditResult& result, std::vector<std::string>& rejects, const std::string& title) {
+static void pushFail(EditResult& result, std::vector<std::string>& rejects, const std::string& title, const std::string& detail = "") {
 	rejects.emplace_back(title);
 	ChainStep step;
 	step.state = STEP_FAIL;
 	step.title = title;
+	step.detail = detail;
+	step.open = !detail.empty();
 	result.steps.push_back(step);
 }
 
 
-static void pushOk(EditResult& result, std::vector<std::string>& changes, const std::string& title) {
+static void pushOk(EditResult& result, std::vector<std::string>& changes, const std::string& title, const std::string& detail = "") {
 	changes.emplace_back(title);
 	result.summary += title + " ";
 	ChainStep step;
 	step.state = STEP_OK;
 	step.title = title;
+	step.detail = detail;
+	step.open = !detail.empty();
 	result.steps.push_back(step);
+}
+
+
+static void pushNote(EditResult& result, std::vector<std::string>& notes, const std::string& title, const std::string& detail = "") {
+	notes.emplace_back(title);
+	ChainStep step;
+	step.state = STEP_OK;
+	step.title = title;
+	step.detail = detail;
+	step.open = !detail.empty();
+	result.steps.push_back(step);
+}
+
+
+static std::string realPortLines(engine::Module* module) {
+	if (!module)
+		return "The module is missing.\n";
+	std::string text;
+	auto list = [&](bool input) {
+		text += input ? "Input ports:\n" : "Output ports:\n";
+		const std::vector<engine::PortInfo*>& infos = input ? module->inputInfos : module->outputInfos;
+		if (infos.empty()) {
+			text += "None.\n";
+			return;
+		}
+		int shown = std::min((int) infos.size(), 24);
+		for (int i = 0; i < shown; i++)
+			text += string::f("id %d %s.\n", i, portName(module, input, i).c_str());
+		if ((int) infos.size() > shown)
+			text += "The port list is truncated.\n";
+	};
+	list(false);
+	list(true);
+	return text;
+}
+
+
+static std::string realParamLines(engine::Module* module) {
+	if (!module)
+		return "The module is missing.\n";
+	std::string text = "Parameters:\n";
+	int shown = 0;
+	for (engine::ParamQuantity* pq : module->paramQuantities) {
+		if (!pq)
+			continue;
+		text += string::f("id %d %s.\n", pq->paramId, pq->getLabel().c_str());
+		if (++shown >= 24) {
+			text += "The parameter list is truncated.\n";
+			break;
+		}
+	}
+	if (!shown)
+		text += "None.\n";
+	return text;
+}
+
+
+static std::string portMissDetail(engine::Module* outputModule, const std::string& outputLabel, int outputId, engine::Module* inputModule, const std::string& inputLabel, int inputId) {
+	std::string detail = "Rack skips this action.\n";
+	if (outputId < 0 && outputModule) {
+		detail += "The output name is not on " + moduleLabel(outputModule) + ".\n";
+		if (!outputLabel.empty())
+			detail += "The request name is " + outputLabel + ".\n";
+		detail += realPortLines(outputModule);
+	}
+	if (inputId < 0 && inputModule) {
+		detail += "The input name is not on " + moduleLabel(inputModule) + ".\n";
+		if (!inputLabel.empty())
+			detail += "The request name is " + inputLabel + ".\n";
+		detail += realPortLines(inputModule);
+	}
+	return detail;
+}
+
+
+static bool assignDisplayValue(engine::ParamQuantity* pq, json_t* valueJ) {
+	if (!pq || !valueJ)
+		return false;
+	if (json_is_number(valueJ)) {
+		pq->setDisplayValue((float) json_number_value(valueJ));
+		return true;
+	}
+	if (!json_is_string(valueJ))
+		return false;
+	std::string text = json_string_value(valueJ);
+	float before = pq->getImmediateValue();
+	pq->setDisplayValueString(text);
+	float range = std::fabs(pq->getMaxValue() - pq->getMinValue());
+	float tolerance = std::max(1e-6f, range * 1e-6f);
+	if (std::fabs(pq->getImmediateValue() - before) <= tolerance) {
+		float number = 0.f;
+		if (parseLeadingNumber(text, &number))
+			pq->setDisplayValue(number);
+	}
+	return true;
 }
 
 
@@ -1166,10 +1570,15 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 		std::string fallback = redactKey(string::trim(modelText));
 		if (fallback.size() > 1200)
 			fallback.resize(1200);
-		if (fallback.empty())
-			result.text = "The response is not valid.\nThe patch is the same.\n\n" + signalMermaid(contextIds, std::vector<int64_t>());
-		else
-			result.text = fallback + "\nThe patch is the same.\n\n" + signalMermaid(contextIds, std::vector<int64_t>());
+		result.explanation = fallback;
+		result.sameReason = "No action changed the patch. The response is not valid.";
+		ChainStep step;
+		step.state = STEP_FAIL;
+		step.title = "The response is not valid.";
+		step.detail = "The response has no actions.";
+		step.open = true;
+		result.steps.push_back(step);
+		result.text = result.sameReason + "\n\n" + signalMermaid(contextIds, std::vector<int64_t>());
 		return result;
 	}
 	DEFER({json_decref(rootJ);});
@@ -1178,19 +1587,21 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 	json_t* explanationJ = jsonPick(rootJ, "explanation", "summary", "message");
 	if (json_is_string(explanationJ))
 		explanation = redactKey(json_string_value(explanationJ));
+	json_t* researchJ = jsonPick(rootJ, "research", "study", "technique");
+	if (json_is_string(researchJ))
+		result.research = redactKey(string::trim(json_string_value(researchJ)));
+	result.explanation = explanation;
 
 	json_t* actionsJ = jsonPick(rootJ, "actions", "edits", "commands");
 	if (!json_is_array(actionsJ)) {
-		result.explanation = explanation;
+		result.sameReason = "No action changed the patch. The response has no actions.";
 		ChainStep same;
 		same.state = STEP_OK;
-		same.title = "The patch is the same.";
+		same.title = "No action changed the patch.";
+		same.detail = "The response has no actions.";
+		same.open = true;
 		result.steps.push_back(same);
-		if (explanation.empty())
-			result.text = "The response is not valid.\nThe patch is the same.";
-		else
-			result.text = explanation + "\nThe patch is the same.";
-		result.text += "\n\n" + signalMermaid(contextIds, std::vector<int64_t>());
+		result.text = result.sameReason + "\n\n" + signalMermaid(contextIds, std::vector<int64_t>());
 		return result;
 	}
 
@@ -1198,11 +1609,10 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 	size_t limit = std::min((size_t) MAX_ACTIONS, json_array_size(actionsJ));
 	history::ComplexAction* complex = new history::ComplexAction;
 	complex->name = "permute patch";
-	int64_t lastAddedId = -1;
 	std::vector<int64_t> addedIds;
 	std::vector<std::string> changes;
 	std::vector<std::string> rejects;
-	Vec cursor = anchorPos(contextIds);
+	std::vector<std::string> notes;
 	int applied = 0;
 
 	for (size_t i = 0; i < limit; i++) {
@@ -1229,46 +1639,47 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 					pushFail(result, rejects, "A module is missing.");
 					continue;
 				}
-				engine::Module* module = resolveModule(moduleId, isNew, lastAddedId);
+				engine::Module* module = resolveModule(moduleId, isNew, addedIds);
 				if (!module) {
 					pushFail(result, rejects, "A module is missing.");
 					continue;
 				}
-				json_t* paramJ = jsonPick(actionJ, "param", "parameter", "name");
-				if (!json_is_string(paramJ)) {
-					pushFail(result, rejects, "A parameter is missing.");
-					continue;
-				}
-				int paramId = findParamId(module, json_string_value(paramJ));
-				if (paramId < 0 || paramId >= (int) module->paramQuantities.size()) {
-					pushFail(result, rejects, "A parameter is missing.");
+				std::string paramText = jsonTextValue(jsonPick(actionJ, "param", "parameter", "name"));
+				int paramId = findParamId(module, paramText);
+				if (paramId < 0 || paramId >= (int) module->paramQuantities.size() || !module->paramQuantities[paramId]) {
+					std::string title = paramId == -2 ? "The parameter name is not unique." : "A parameter is missing.";
+					pushFail(result, rejects, title, "Rack skips this action.\n" + realParamLines(module));
 					continue;
 				}
 				engine::ParamQuantity* pq = module->getParamQuantity(paramId);
 				if (!pq) {
-					pushFail(result, rejects, "A parameter is missing.");
+					pushFail(result, rejects, "A parameter is missing.", "Rack skips this action.\n" + realParamLines(module));
 					continue;
 				}
-				float oldValue = pq->getValue();
+				float oldValue = pq->getImmediateValue();
+				std::string oldShown = pq->getDisplayValueString() + pq->getUnit();
 				json_t* valueJ = jsonPick(actionJ, "value", "display", "text");
-				if (json_is_string(valueJ))
-					pq->setDisplayValueString(json_string_value(valueJ));
-				else if (json_is_number(valueJ))
-					pq->setDisplayValue((float) json_number_value(valueJ));
-				else {
-					pushFail(result, rejects, "A parameter value is missing.");
+				if (!assignDisplayValue(pq, valueJ)) {
+					pushFail(result, rejects, "A parameter value is missing.", "Rack skips this action.\n" + realParamLines(module));
 					continue;
 				}
-				float newValue = pq->getValue();
-				if (std::fabs(newValue - oldValue) <= 1e-6f)
+				float newValue = pq->getImmediateValue();
+				std::string newShown = pq->getDisplayValueString() + pq->getUnit();
+				float range = std::fabs(pq->getMaxValue() - pq->getMinValue());
+				float tolerance = std::max(1e-5f, range * 1e-5f);
+				std::string detail = "The old value is " + oldShown + ".\nThe new value is " + newShown + ".\n" + string::f("The parameter id is %d.", paramId);
+				std::string label = pq->getLabel();
+				if (std::fabs(newValue - oldValue) <= tolerance && oldShown == newShown) {
+					pushNote(result, notes, "The " + moduleLabel(module) + " " + label + " stays at " + oldShown + ".", detail);
 					continue;
+				}
 				history::ParamChange* change = new history::ParamChange;
 				change->moduleId = module->id;
 				change->paramId = paramId;
 				change->oldValue = oldValue;
 				change->newValue = newValue;
 				complex->push(change);
-				pushOk(result, changes, "The " + moduleLabel(module) + " " + pq->getLabel() + " is " + pq->getDisplayValueString() + pq->getUnit() + ".");
+				pushOk(result, changes, "The " + moduleLabel(module) + " " + label + " changes from " + oldShown + " to " + newShown + ".", detail);
 				applied++;
 			}
 			else if (op == "addcable" || op == "connect" || op == "cable") {
@@ -1281,22 +1692,18 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 					pushFail(result, rejects, "A module is missing.");
 					continue;
 				}
-				engine::Module* outputModule = resolveModule(outputModuleId, outputNew, lastAddedId);
-				engine::Module* inputModule = resolveModule(inputModuleId, inputNew, lastAddedId);
+				engine::Module* outputModule = resolveModule(outputModuleId, outputNew, addedIds);
+				engine::Module* inputModule = resolveModule(inputModuleId, inputNew, addedIds);
 				if (!outputModule || !inputModule) {
 					pushFail(result, rejects, "A module is missing.");
 					continue;
 				}
-				json_t* outputJ = jsonPick(actionJ, "output", "outputPort", "from");
-				json_t* inputJ = jsonPick(actionJ, "input", "inputPort", "to");
-				if (!json_is_string(outputJ) || !json_is_string(inputJ)) {
-					pushFail(result, rejects, "A port is missing.");
-					continue;
-				}
-				int outputId = findPortId(outputModule, false, json_string_value(outputJ));
-				int inputId = findPortId(inputModule, true, json_string_value(inputJ));
+				std::string outputLabel = jsonTextValue(jsonPick(actionJ, "output", "outputPort", "from"));
+				std::string inputLabel = jsonTextValue(jsonPick(actionJ, "input", "inputPort", "to"));
+				int outputId = findPortId(outputModule, false, outputLabel);
+				int inputId = findPortId(inputModule, true, inputLabel);
 				if (outputId < 0 || inputId < 0) {
-					pushFail(result, rejects, "A port is missing.");
+					pushFail(result, rejects, "A port is missing.", portMissDetail(outputModule, outputLabel, outputId, inputModule, inputLabel, inputId));
 					continue;
 				}
 				bool exists = false;
@@ -1307,8 +1714,10 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 					if (cable->outputModule == outputModule && cable->outputId == outputId && cable->inputModule == inputModule && cable->inputId == inputId)
 						exists = true;
 				}
-				if (exists)
+				if (exists) {
+					pushNote(result, notes, "The cable is already on the rack.");
 					continue;
+				}
 				engine::Cable* cable = new engine::Cable;
 				cable->outputModule = outputModule;
 				cable->outputId = outputId;
@@ -1323,7 +1732,7 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 					APP->engine->removeCable(cable);
 					delete cable;
 					delete widget;
-					pushFail(result, rejects, "A port is missing.");
+					pushFail(result, rejects, "A port is missing.", portMissDetail(outputModule, outputLabel, -1, inputModule, inputLabel, -1));
 					continue;
 				}
 				widget->color = APP->scene->rack->getNextCableColor();
@@ -1344,22 +1753,18 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 					pushFail(result, rejects, "A module is missing.");
 					continue;
 				}
-				engine::Module* outputModule = resolveModule(outputModuleId, outputNew, lastAddedId);
-				engine::Module* inputModule = resolveModule(inputModuleId, inputNew, lastAddedId);
+				engine::Module* outputModule = resolveModule(outputModuleId, outputNew, addedIds);
+				engine::Module* inputModule = resolveModule(inputModuleId, inputNew, addedIds);
 				if (!outputModule || !inputModule) {
 					pushFail(result, rejects, "A module is missing.");
 					continue;
 				}
-				json_t* outputJ = jsonPick(actionJ, "output", "outputPort", "from");
-				json_t* inputJ = jsonPick(actionJ, "input", "inputPort", "to");
-				if (!json_is_string(outputJ) || !json_is_string(inputJ)) {
-					pushFail(result, rejects, "A port is missing.");
-					continue;
-				}
-				int outputId = findPortId(outputModule, false, json_string_value(outputJ));
-				int inputId = findPortId(inputModule, true, json_string_value(inputJ));
+				std::string outputLabel = jsonTextValue(jsonPick(actionJ, "output", "outputPort", "from"));
+				std::string inputLabel = jsonTextValue(jsonPick(actionJ, "input", "inputPort", "to"));
+				int outputId = findPortId(outputModule, false, outputLabel);
+				int inputId = findPortId(inputModule, true, inputLabel);
 				if (outputId < 0 || inputId < 0) {
-					pushFail(result, rejects, "A port is missing.");
+					pushFail(result, rejects, "A port is missing.", portMissDetail(outputModule, outputLabel, outputId, inputModule, inputLabel, inputId));
 					continue;
 				}
 				CableWidget* found = NULL;
@@ -1404,23 +1809,29 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 					continue;
 				}
 				APP->engine->addModule(module);
-				ModuleWidget* widget = model->createModuleWidget(module);
+				ModuleWidget* widget = NULL;
 				try {
-					APP->scene->rack->setModulePosNearest(widget, cursor);
+					widget = model->createModuleWidget(module);
+					if (!widget)
+						throw Exception("The module has no panel.");
+					widget->setPosition(placeNearContext(widget, contextIds));
 					APP->scene->rack->addModule(widget);
 				}
 				catch (Exception&) {
-					delete widget;
+					if (widget)
+						delete widget;
+					else {
+						APP->engine->removeModule(module);
+						delete module;
+					}
 					pushFail(result, rejects, "The module is not installed.");
 					continue;
 				}
-				cursor = Vec(widget->box.pos.x + widget->box.size.x, widget->box.pos.y);
 				history::ModuleAdd* add = new history::ModuleAdd;
 				add->setModule(widget);
 				complex->push(add);
-				lastAddedId = module->id;
 				addedIds.push_back(module->id);
-				pushOk(result, changes, "The module " + moduleLabel(module) + " is on the rack.");
+				pushOk(result, changes, "The module " + moduleLabel(module) + " is on the rack.", realPortLines(module));
 				applied++;
 			}
 			else {
@@ -1451,14 +1862,22 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 		step.title = "Rack applies the first 8 actions.";
 		result.steps.push_back(step);
 	}
-	if (!rejects.empty())
-		body += string::f("Rack rejects %d actions. A module or a port is missing.\n", (int) rejects.size());
 	if (!result.changed) {
-		body += "The patch is the same.\n";
-		ChainStep step;
-		step.state = STEP_OK;
-		step.title = "The patch is the same.";
-		result.steps.push_back(step);
+		int reasons = (int) rejects.size() + (int) notes.size();
+		result.sameReason = "No action changed the patch.";
+		if (reasons == 1)
+			result.sameReason += " " + (notes.empty() ? rejects[0] : notes[0]);
+		else if (reasons == 0)
+			result.sameReason += " The response has no actions.";
+		body += result.sameReason + "\n";
+		if (result.steps.empty()) {
+			ChainStep step;
+			step.state = STEP_OK;
+			step.title = "No action changed the patch.";
+			step.detail = "The response has no actions.";
+			step.open = true;
+			result.steps.push_back(step);
+		}
 	}
 	else {
 		body += "Undo restores the previous patch.\n";
@@ -1472,8 +1891,9 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 	return result;
 }
 
-// Chain of thought in the transcript. A summary line opens into steps.
-// Each step has a status mark and optional detail.
+// Chain of thought in the transcript. paintChain draws each step.
+// A Research step, when present, sits before the plan step.
+// Each step has a summary, a status mark, and optional detail.
 
 
 static bool prepareNotes(NVGcontext* vg) {
@@ -1485,8 +1905,24 @@ static bool prepareNotes(NVGcontext* vg) {
 	nvgFontFaceId(vg, font->handle);
 	nvgFontSize(vg, NOTES_FONT_SIZE);
 	nvgTextLineHeight(vg, 1.25f);
-	nvgFillColor(vg, NOTES_FG);
+	nvgFillColor(vg, TEXT_TITLE);
 	return true;
+}
+
+
+static NVGcolor summaryColor(StepState state) {
+	if (state == STEP_FAIL)
+		return TEXT_FAIL;
+	if (state == STEP_RUN || state == STEP_WAIT)
+		return TEXT_MUTED;
+	return TEXT_TITLE;
+}
+
+
+static NVGcolor stepTitleColor(StepState state) {
+	if (state == STEP_FAIL)
+		return TEXT_FAIL;
+	return TEXT_TITLE;
 }
 
 
@@ -1508,10 +1944,10 @@ static float notesTextWidth(NVGcontext* vg, const char* text) {
 }
 
 
-static void drawStepMark(NVGcontext* vg, float x, float y, StepState state, bool open, bool summary) {
+static void drawStepMark(NVGcontext* vg, float x, float y, StepState state, bool open, bool summary, NVGcolor color) {
 	float cy = y + 7.f;
-	nvgStrokeColor(vg, NOTES_FG);
-	nvgFillColor(vg, NOTES_FG);
+	nvgStrokeColor(vg, color);
+	nvgFillColor(vg, color);
 	nvgStrokeWidth(vg, 1.f);
 	nvgLineCap(vg, NVG_ROUND);
 	nvgLineJoin(vg, NVG_ROUND);
@@ -1580,8 +2016,9 @@ struct Transcript : widget::Widget {
 		float summaryH = notesTextHeight(vg, textW, summary);
 		float rowH = std::max(16.f, summaryH);
 		if (paint) {
-			drawStepMark(vg, x, y, line.summaryState, line.open, true);
-			nvgFillColor(vg, NOTES_FG);
+			NVGcolor summaryTone = summaryColor(line.summaryState);
+			drawStepMark(vg, x, y, line.summaryState, line.open, true, summaryTone);
+			nvgFillColor(vg, summaryTone);
 			nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
 			nvgTextBox(vg, x + 14.f, y + 1.f, textW, summary.c_str(), NULL);
 			ChainHit hit;
@@ -1604,8 +2041,8 @@ struct Transcript : widget::Widget {
 				if (step.open && !step.detail.empty())
 					cursor += notesTextHeight(vg, bodyW, step.detail) + 4.f;
 			}
-			NVGcolor rule = NOTES_FG;
-			rule.a = 0.35f;
+			NVGcolor rule = TEXT_MUTED;
+			rule.a = 0.45f;
 			nvgBeginPath(vg);
 			nvgMoveTo(vg, x + 10.f, lineTop);
 			nvgLineTo(vg, x + 10.f, std::max(lineTop, cursor - 6.f));
@@ -1619,8 +2056,9 @@ struct Transcript : widget::Widget {
 			float titleH = notesTextHeight(vg, bodyW, step.title);
 			float stepH = std::max(16.f, titleH);
 			if (paint) {
-				drawStepMark(vg, x + 14.f, y, step.state, step.open, false);
-				nvgFillColor(vg, NOTES_FG);
+				NVGcolor mark = step.state == STEP_WAIT || step.state == STEP_RUN ? TEXT_MUTED : stepTitleColor(step.state);
+				drawStepMark(vg, x + 14.f, y, step.state, step.open, false, mark);
+				nvgFillColor(vg, stepTitleColor(step.state));
 				nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
 				nvgTextBox(vg, x + 28.f, y + 1.f, bodyW, step.title.c_str(), NULL);
 				if (!step.detail.empty()) {
@@ -1635,7 +2073,7 @@ struct Transcript : widget::Widget {
 			if (step.open && !step.detail.empty()) {
 				float detailH = notesTextHeight(vg, bodyW, step.detail);
 				if (paint) {
-					nvgFillColor(vg, NOTES_FG);
+					nvgFillColor(vg, TEXT_DETAIL);
 					nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
 					nvgTextBox(vg, x + 28.f, y, bodyW, step.detail.c_str(), NULL);
 				}
@@ -1655,7 +2093,7 @@ struct Transcript : widget::Widget {
 		}
 		if (!lines || lines->empty()) {
 			if (paint && fontOk) {
-				nvgFillColor(vg, NOTES_FG);
+				nvgFillColor(vg, TEXT_MUTED);
 				nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
 				nvgText(vg, 8.f, 8.f, "The transcript is empty.", NULL);
 			}
@@ -1671,7 +2109,7 @@ struct Transcript : widget::Widget {
 				float textW = std::max(20.f, width - 4.f);
 				float textH = fontOk ? notesTextHeight(vg, textW, line.text) : NOTES_FONT_SIZE;
 				if (paint && fontOk) {
-					nvgFillColor(vg, NOTES_FG);
+					nvgFillColor(vg, TEXT_TITLE);
 					nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
 					nvgTextBox(vg, 8.f, y, textW, line.text.c_str(), NULL);
 				}
@@ -1752,6 +2190,35 @@ struct Conversation : ui::ScrollWidget {
 struct PromptField : ui::TextField {
 	std::function<void()> onSubmit;
 	std::function<void(const std::string&)> onEdit;
+	double caretEpoch = 0.0;
+
+	void showCaret() {
+		caretEpoch = system::getTime();
+	}
+
+	bool caretVisible() const {
+		if (!APP->event || this != APP->event->selectedWidget)
+			return false;
+		double elapsed = system::getTime() - caretEpoch;
+		if (elapsed < 0.0)
+			elapsed = 0.0;
+		return std::fmod(elapsed, 1.0) < 0.5;
+	}
+
+	void onSelect(const SelectEvent& e) override {
+		showCaret();
+		TextField::onSelect(e);
+	}
+
+	void onSelectKey(const SelectKeyEvent& e) override {
+		TextField::onSelectKey(e);
+		showCaret();
+	}
+
+	void onSelectText(const SelectTextEvent& e) override {
+		TextField::onSelectText(e);
+		showCaret();
+	}
 
 	void onAction(const ActionEvent& e) override {
 		if (onSubmit)
@@ -1759,8 +2226,17 @@ struct PromptField : ui::TextField {
 	}
 
 	void onChange(const ChangeEvent& e) override {
+		showCaret();
 		if (onEdit)
 			onEdit(text);
+	}
+
+	void onButton(const ButtonEvent& e) override {
+		TextField::onButton(e);
+		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT && APP->event) {
+			APP->event->setSelectedWidget(this);
+			showCaret();
+		}
 	}
 
 	float textWidthAt(NVGcontext* vg, int index) {
@@ -1778,7 +2254,9 @@ struct PromptField : ui::TextField {
 		nvgSave(args.vg);
 		nvgScissor(args.vg, 0.f, 0.f, box.size.x, box.size.y);
 		nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
-		std::string shown = text.empty() ? placeholder : text;
+		bool focused = APP->event && this == APP->event->selectedWidget;
+		bool showPlaceholder = text.empty() && !focused;
+		std::string shown = showPlaceholder ? placeholder : text;
 		float bounds[4];
 		nvgTextBounds(args.vg, 0.f, 0.f, shown.c_str(), NULL, bounds);
 		float textW = bounds[2] - bounds[0];
@@ -1786,12 +2264,11 @@ struct PromptField : ui::TextField {
 		float x = 0.f;
 		if (!text.empty() && textW > avail)
 			x = avail - textW;
-		NVGcolor color = NOTES_FG;
-		if (text.empty())
-			color.a = 0.45f;
+		NVGcolor color = showPlaceholder ? TEXT_MUTED : TEXT_TITLE;
 		nvgFillColor(args.vg, color);
-		nvgText(args.vg, x, box.size.y * 0.5f, shown.c_str(), NULL);
-		if (this == APP->event->selectedWidget && !text.empty()) {
+		if (!shown.empty())
+			nvgText(args.vg, x, box.size.y * 0.5f, shown.c_str(), NULL);
+		if (focused && !text.empty()) {
 			int begin = std::min(cursor, selection);
 			int end = std::max(cursor, selection);
 			if (begin != end) {
@@ -1799,19 +2276,21 @@ struct PromptField : ui::TextField {
 				float x1 = x + textWidthAt(args.vg, end);
 				nvgBeginPath(args.vg);
 				nvgRect(args.vg, x0, 3.f, std::max(1.f, x1 - x0), box.size.y - 6.f);
-				NVGcolor fill = NOTES_FG;
-				fill.a = 0.25f;
+				NVGcolor fill = TEXT_TITLE;
+				fill.a = 0.22f;
 				nvgFillColor(args.vg, fill);
 				nvgFill(args.vg);
-				nvgFillColor(args.vg, NOTES_FG);
+				nvgFillColor(args.vg, TEXT_TITLE);
 				nvgText(args.vg, x, box.size.y * 0.5f, text.c_str(), NULL);
 			}
-			float caret = x + textWidthAt(args.vg, cursor);
+		}
+		if (focused && caretVisible()) {
+			float caret = x + textWidthAt(args.vg, text.empty() ? 0 : cursor);
 			nvgBeginPath(args.vg);
 			nvgMoveTo(args.vg, caret, 4.f);
 			nvgLineTo(args.vg, caret, box.size.y - 4.f);
-			nvgStrokeColor(args.vg, NOTES_FG);
-			nvgStrokeWidth(args.vg, 1.f);
+			nvgStrokeColor(args.vg, TEXT_TITLE);
+			nvgStrokeWidth(args.vg, 1.25f);
 			nvgStroke(args.vg);
 		}
 		nvgRestore(args.vg);
@@ -1855,6 +2334,57 @@ struct PromptField : ui::TextField {
 };
 
 
+// Lucide expand: four corners move outward. Lucide x: two strokes.
+// Drawn in NanoVG so the module and the floating panel share one glyph.
+static void drawCornerIcon(NVGcontext* vg, math::Rect box, NVGcolor color, bool closeIcon) {
+	float pad = 4.f;
+	float side = std::min(box.size.x, box.size.y) - pad * 2.f;
+	if (side < 8.f)
+		side = std::min(box.size.x, box.size.y);
+	float scale = side / 24.f;
+	float ox = box.pos.x + (box.size.x - side) * 0.5f;
+	float oy = box.pos.y + (box.size.y - side) * 0.5f;
+	nvgSave(vg);
+	nvgTranslate(vg, ox, oy);
+	nvgScale(vg, scale, scale);
+	nvgBeginPath(vg);
+	if (closeIcon) {
+		nvgMoveTo(vg, 18.f, 6.f);
+		nvgLineTo(vg, 6.f, 18.f);
+		nvgMoveTo(vg, 6.f, 6.f);
+		nvgLineTo(vg, 18.f, 18.f);
+	}
+	else {
+		nvgMoveTo(vg, 21.f, 16.f);
+		nvgLineTo(vg, 21.f, 21.f);
+		nvgLineTo(vg, 16.f, 21.f);
+		nvgMoveTo(vg, 15.f, 15.f);
+		nvgLineTo(vg, 21.f, 21.f);
+		nvgMoveTo(vg, 21.f, 8.f);
+		nvgLineTo(vg, 21.f, 3.f);
+		nvgLineTo(vg, 16.f, 3.f);
+		nvgMoveTo(vg, 15.f, 9.f);
+		nvgLineTo(vg, 21.f, 3.f);
+		nvgMoveTo(vg, 3.f, 16.f);
+		nvgLineTo(vg, 3.f, 21.f);
+		nvgLineTo(vg, 8.f, 21.f);
+		nvgMoveTo(vg, 3.f, 21.f);
+		nvgLineTo(vg, 9.f, 15.f);
+		nvgMoveTo(vg, 3.f, 8.f);
+		nvgLineTo(vg, 3.f, 3.f);
+		nvgLineTo(vg, 8.f, 3.f);
+		nvgMoveTo(vg, 9.f, 9.f);
+		nvgLineTo(vg, 3.f, 3.f);
+	}
+	nvgStrokeColor(vg, color);
+	nvgStrokeWidth(vg, 2.f);
+	nvgLineCap(vg, NVG_ROUND);
+	nvgLineJoin(vg, NVG_ROUND);
+	nvgStroke(vg);
+	nvgRestore(vg);
+}
+
+
 struct SendButton : widget::OpaqueWidget {
 	std::function<void()> action;
 	bool enabled = true;
@@ -1866,10 +2396,7 @@ struct SendButton : widget::OpaqueWidget {
 			return;
 		}
 		nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-		NVGcolor color = NOTES_FG;
-		if (!enabled)
-			color.a = 0.4f;
-		nvgFillColor(args.vg, color);
+		nvgFillColor(args.vg, enabled ? TEXT_TITLE : TEXT_MUTED);
 		nvgText(args.vg, box.size.x * 0.5f, box.size.y * 0.5f, "Send", NULL);
 		nvgRestore(args.vg);
 	}
@@ -1955,21 +2482,21 @@ struct EngineerFace : widget::Widget {
 				return notesTextWidth(vg, text);
 			return 7.2f * (float) std::strlen(text);
 		};
-		const char* expandLabel = floating ? "Close" : "Expand";
-		float right = w - 22.f;
-		float expandW = widthOf(expandLabel);
-		expandBox = math::Rect(math::Vec(right - expandW, 0.f), math::Vec(expandW + 2.f, HEADER_H));
-		right -= expandW + 14.f;
-		float permuteW = widthOf("Permute");
-		permuteBox = math::Rect(math::Vec(right - permuteW, 0.f), math::Vec(permuteW + 2.f, HEADER_H));
-		right -= permuteW + 12.f;
+		float iconRight = w - 22.f;
+		float iconW = std::max(ICON_HIT, 24.f);
+		float iconH = std::max(ICON_HIT, HEADER_H);
+		expandBox = math::Rect(math::Vec(iconRight - iconW, 0.f), math::Vec(iconW, iconH));
+		float right = expandBox.pos.x - 12.f;
 		float analyzeW = widthOf("Analyze");
 		analyzeBox = math::Rect(math::Vec(right - analyzeW, 0.f), math::Vec(analyzeW + 2.f, HEADER_H));
+		right = analyzeBox.pos.x - 12.f;
+		float permuteW = widthOf("Permute");
+		permuteBox = math::Rect(math::Vec(right - permuteW, 0.f), math::Vec(permuteW + 2.f, HEADER_H));
 		float titleW = widthOf("Studio Engineer");
 		showContext = false;
 		if (contextLine && !contextLine->empty()) {
 			float contextW = fontOk ? notesTextWidth(vg, contextLine->c_str()) : 7.2f * (float) contextLine->size();
-			if (8.f + titleW + 12.f + contextW < analyzeBox.pos.x - 8.f)
+			if (8.f + titleW + 12.f + contextW < permuteBox.pos.x - 8.f)
 				showContext = true;
 		}
 		if (vg)
@@ -2011,47 +2538,45 @@ struct EngineerFace : widget::Widget {
 			return;
 		nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
 		float cy = HEADER_H * 0.5f;
-		nvgFillColor(vg, NOTES_FG);
+		nvgFillColor(vg, TEXT_TITLE);
 		nvgText(vg, 8.f, cy, "Studio Engineer", NULL);
 		if (showContext && contextLine) {
 			float titleW = notesTextWidth(vg, "Studio Engineer");
+			nvgFillColor(vg, TEXT_DETAIL);
 			nvgText(vg, 8.f + titleW + 12.f, cy, contextLine->c_str(), NULL);
 		}
 		auto modeText = [&](const char* label, math::Rect box, bool active) {
-			NVGcolor color = NOTES_FG;
-			if (!active)
-				color.a = 0.4f;
-			nvgFillColor(vg, color);
+			nvgFillColor(vg, active ? TEXT_TITLE : TEXT_MUTED);
 			nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
 			nvgText(vg, box.pos.x, cy, label, NULL);
 			if (active) {
 				nvgBeginPath(vg);
 				nvgMoveTo(vg, box.pos.x, HEADER_H - 3.f);
 				nvgLineTo(vg, box.pos.x + box.size.x - 2.f, HEADER_H - 3.f);
-				nvgStrokeColor(vg, NOTES_FG);
+				nvgStrokeColor(vg, TEXT_TITLE);
 				nvgStrokeWidth(vg, 1.f);
 				nvgStroke(vg);
 			}
 		};
 		bool permute = permuteMode && *permuteMode;
-		modeText("Analyze", analyzeBox, !permute);
 		modeText("Permute", permuteBox, permute);
-		modeText(floating ? "Close" : "Expand", expandBox, false);
+		modeText("Analyze", analyzeBox, !permute);
+		drawCornerIcon(vg, expandBox, TEXT_TITLE, floating);
 		float markX = box.size.x - 12.f;
 		bool ok = apiOk && *apiOk;
 		nvgBeginPath(vg);
 		nvgCircle(vg, markX, cy, 3.2f);
 		if (ok) {
-			nvgFillColor(vg, NOTES_FG);
+			nvgFillColor(vg, TEXT_TITLE);
 			nvgFill(vg);
 		}
 		else {
-			nvgStrokeColor(vg, NOTES_FG);
+			nvgStrokeColor(vg, TEXT_MUTED);
 			nvgStrokeWidth(vg, 1.f);
 			nvgStroke(vg);
 		}
-		NVGcolor rule = NOTES_FG;
-		rule.a = 0.25f;
+		NVGcolor rule = TEXT_MUTED;
+		rule.a = 0.45f;
 		nvgBeginPath(vg);
 		nvgMoveTo(vg, 0.f, HEADER_H - 0.5f);
 		nvgLineTo(vg, box.size.x, HEADER_H - 0.5f);
@@ -2123,7 +2648,7 @@ struct EngineerPanel : widget::OpaqueWidget {
 		nvgRect(args.vg, 0.f, 0.f, box.size.x, box.size.y);
 		nvgFillColor(args.vg, NOTES_BG);
 		nvgFill(args.vg);
-		nvgStrokeColor(args.vg, NOTES_FG);
+		nvgStrokeColor(args.vg, TEXT_MUTED);
 		nvgStrokeWidth(args.vg, 1.f);
 		nvgStroke(args.vg);
 		Widget::draw(args);
@@ -2170,9 +2695,308 @@ static std::string clipDetail(const std::string& text) {
 }
 
 
+static bool commandWord(const std::string& word) {
+	static const char* words[] = {
+		"a", "an", "the", "and", "or", "of", "to", "for", "with", "on", "in", "into", "from",
+		"add", "remove", "change", "make", "set", "connect", "disconnect", "cable", "cables",
+		"module", "modules", "patch", "new", "more", "some", "another", "please", "permute",
+		"not", "interesting", "louder", "quieter", "this", "that", "it", "its", "be", "is",
+		"are", "do", "only", "level", "levels", "mix", "channel", "channels", "audio", "sound",
+		"rack", "use", "want", "need", "can", "will", "must", "up", "down", "left", "right",
+		"few", "bit", "little", "very", "existing", "current", "whole", "all", "vco", "lfo",
+		"vca", "vcf", "adsr", "eq", "fm", "cv", "clock", "gate", "out", "output", "input"
+	};
+	for (const char* item : words) {
+		if (word == item)
+			return true;
+	}
+	return false;
+}
+
+
+static bool promptNeedsResearch(const std::string& request) {
+	std::string raw = string::trim(request);
+	if (raw.empty())
+		return false;
+	std::string lower = string::lowercase(raw);
+	static const char* cues[] = {
+		"style of", "inspired by", "in the style", "technique", "genre",
+		"drone", "minimalis", "serialis", "baroque", "just intonation",
+		"microton", "granular", "buchla", "spectral", "musique",
+		"west coast", "synthesis", "polyrhythm", "atonal", "ambient", "intonation"
+	};
+	for (const char* cue : cues) {
+		if (lower.find(cue) != std::string::npos)
+			return true;
+	}
+	int names = 0;
+	std::string token;
+	auto flush = [&]() {
+		if (token.size() >= 2 && !commandWord(token))
+			names++;
+		token.clear();
+	};
+	for (unsigned char c : lower) {
+		if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+			token.push_back((char) c);
+		else
+			flush();
+	}
+	flush();
+	if (names >= 2)
+		return true;
+	std::string only;
+	bool single = true;
+	for (unsigned char c : lower) {
+		if ((c >= 'a' && c <= 'z'))
+			only.push_back((char) c);
+		else if (c != ' ' && c != '\t')
+			single = false;
+		else if (!only.empty())
+			break;
+	}
+	return single && only.size() >= 3 && !commandWord(only);
+}
+
+
+static bool promptWantsModules(const std::string& request) {
+	std::string lower = string::lowercase(request);
+	if (lower.find("module") != std::string::npos)
+		return true;
+	if (lower.find("add") == std::string::npos)
+		return false;
+	if (lower.find("cable") != std::string::npos)
+		return false;
+	return true;
+}
+
+
+static std::string permuteSystemPrompt(bool wantsModules, bool wantsResearch) {
+	std::string text =
+		"You edit a VCV Rack patch. "
+		"Return one JSON object and no other text. ";
+	if (wantsResearch) {
+		text +=
+			"The user request names a person, a style, or a technique. "
+			"The JSON object must have the key research. "
+			"Put research before explanation. "
+			"research is plain text in short sentences. "
+			"Name the musical ideas you will use. "
+			"Then name the modules or the parameters those ideas become. "
+			"When the ideas fit, name drones, intervals, or sustained tones. "
+			"Do not call a search service. "
+			"Write the research from your own knowledge. ";
+	}
+	text +=
+		"The JSON object has the keys explanation and actions. "
+		"explanation is plain text in short sentences. "
+		"Do not use contractions. Do not use -ing verb forms. "
+		"Use only these modals: can, will, must. "
+		"actions is an array of at most 8 objects. "
+		"Each object has the key op. "
+		"op setParam requires moduleId, param, and value. "
+		"param is the parameter id or the parameter label from the snapshot. "
+		"value is the display value with no unit. "
+		"The value must differ from the current display value. "
+		"op addCable requires outputModuleId, output, inputModuleId, and input. "
+		"op removeCable requires outputModuleId, output, inputModuleId, and input. "
+		"output and input are a port id or a port name copied from the snapshot. "
+		"Do not invent a port name. "
+		"op addModule requires plugin and slug from the installed module list. "
+		"Fundamental, Core, and every other installed plugin are valid. "
+		"Use moduleId \"new\" for the last module added in this array. "
+		"Use moduleId \"new1\" for the first added module and \"new2\" for the second. "
+		"You must change the patch. Do not repeat the previous change. "
+		"If the user request is present, follow that request. "
+		"Copy module ids, parameter ids, parameter labels, port ids, and port names from the snapshot. "
+		"Do not invent modules or ports. ";
+	if (wantsModules) {
+		text +=
+			"The user asks for new modules. "
+			"The first actions must be addModule. "
+			"Put cable actions after the addModule actions. "
+			"A cable to a new module uses moduleId new, new1, or new2. "
+			"Use a port id or a port name that belongs to that module. ";
+	}
+	if (wantsResearch) {
+		text +=
+			"Example: {\"research\":\"The work uses sustained drones and close intervals. Those ideas become two VCO frequencies a few cents apart.\",\"explanation\":\"Two VCO frequencies sit a few cents apart.\",\"actions\":[{\"op\":\"setParam\",\"moduleId\":12,\"param\":\"0\",\"value\":220}]}";
+	}
+	else {
+		text +=
+			"Example: {\"explanation\":\"The VCO frequency is 220 Hz.\",\"actions\":[{\"op\":\"setParam\",\"moduleId\":12,\"param\":\"0\",\"value\":220}]}";
+	}
+	return text;
+}
+
+
+static void presentResearch(ChatLine& line, const std::string& research, bool expect) {
+	if (research.empty() && !expect)
+		return;
+	std::string detail = research.empty() ? "The response names no technique." : clipDetail(research);
+	for (ChainStep& step : line.steps) {
+		if (step.title != "Research.")
+			continue;
+		step.state = research.empty() ? STEP_FAIL : STEP_OK;
+		step.detail = detail;
+		step.open = true;
+		return;
+	}
+	ChainStep step;
+	step.state = research.empty() ? STEP_FAIL : STEP_OK;
+	step.title = "Research.";
+	step.detail = detail;
+	step.open = true;
+	int plan = (int) line.steps.size();
+	for (int i = 0; i < (int) line.steps.size(); i++) {
+		if (line.steps[i].title.find("plan") != std::string::npos) {
+			plan = i;
+			break;
+		}
+	}
+	line.steps.insert(line.steps.begin() + plan, step);
+}
+
+
+// Drag API.
+// viewportFullRows() counts full rack rows in the rack viewport. A partial row is dropped.
+// maxRowSpan() is the drag limit. It is at least 8. It is larger when the viewport shows more full rows.
+// RowSpanDrag is the bottom-edge handle. The drag snaps the height through setRowSpan.
+// The span is an integer at modules[].data.rowSpan. One-row modules do not use this handle.
+
+
+static bool rackViewportIsLive() {
+	if (!APP->scene || !APP->scene->rackScroll)
+		return false;
+	float height = APP->scene->rackScroll->box.size.y;
+	return std::isfinite(height) && height > 1.f && height < 1.0e6f;
+}
+
+
+static float rackViewportHeightPx() {
+	float viewH = 0.f;
+	if (rackViewportIsLive())
+		viewH = APP->scene->rackScroll->box.size.y;
+	else if (APP->window && APP->window->win) {
+		int winH = 0;
+		glfwGetWindowSize(APP->window->win, NULL, &winH);
+		viewH = (float) winH;
+		if (APP->scene && APP->scene->menuBar && !APP->window->isFullScreen()) {
+			float menuH = APP->scene->menuBar->box.size.y;
+			if (std::isfinite(menuH) && menuH > 0.f && menuH < viewH)
+				viewH -= menuH;
+		}
+	}
+	if (APP->scene && APP->scene->rackScroll) {
+		Scrollbar* bar = APP->scene->rackScroll->horizontalScrollbar;
+		if (bar && bar->isVisible()) {
+			float barH = bar->box.size.y;
+			if (std::isfinite(barH) && barH > 0.f && barH < viewH)
+				viewH -= barH;
+		}
+	}
+	if (!std::isfinite(viewH) || viewH < 0.f)
+		return 0.f;
+	return viewH;
+}
+
+
+static int viewportFullRows() {
+	float zoom = 1.f;
+	if (APP->scene && APP->scene->rackScroll) {
+		zoom = APP->scene->rackScroll->getZoom();
+		if (!(zoom > 0.f) || !std::isfinite(zoom))
+			zoom = 1.f;
+	}
+	int rows = (int) std::floor((rackViewportHeightPx() / zoom) / RACK_GRID_HEIGHT);
+	if (rows < 1)
+		rows = 1;
+	return rows;
+}
+
+
+static int maxRowSpan() {
+	return std::max(8, viewportFullRows());
+}
+
+
+static GLFWcursor* rowSpanCursor = NULL;
+
+
+static void setRowSpanCursor(bool resize) {
+	if (!APP->window || !APP->window->win || APP->window->isCursorLocked())
+		return;
+	if (!resize) {
+		glfwSetCursor(APP->window->win, NULL);
+		return;
+	}
+	if (!rowSpanCursor)
+		rowSpanCursor = glfwCreateStandardCursor(GLFW_VRESIZE_CURSOR);
+	if (rowSpanCursor)
+		glfwSetCursor(APP->window->win, rowSpanCursor);
+}
+
+
+static void scrollRackAtVerticalEdge() {
+	if (!APP->scene || !APP->scene->rackScroll)
+		return;
+	RackScrollWidget* scroll = APP->scene->rackScroll;
+	math::Vec pos = APP->scene->getMousePos().minus(scroll->box.pos);
+	math::Rect viewport = scroll->getViewport(scroll->box.zeroPos());
+	const float margin = 24.f;
+	const float speed = 15.f;
+	if (pos.y >= viewport.pos.y + viewport.size.y - margin)
+		scroll->offset.y += speed;
+	else if (pos.y <= viewport.pos.y + margin)
+		scroll->offset.y -= speed;
+}
+
+
+struct StudioEngineerWidget;
+
+
+struct RowSpanDrag : widget::OpaqueWidget {
+	bool dragging = false;
+	float cursorFromEdge = 0.f;
+	math::Rect originalBox;
+	int originalRows = 1;
+
+	void step() override;
+	void draw(const DrawArgs& args) override;
+	void onDragStart(const DragStartEvent& e) override;
+	void onDragMove(const DragMoveEvent& e) override;
+	void onDragEnd(const DragEndEvent& e) override;
+};
+
+
 struct StudioEngineer : engine::Module {
+	int rowSpan = 1;
+	bool rowSpanSaved = false;
+
 	StudioEngineer() {
 		config(0, 0, 0, 0);
+	}
+
+	// modules[].data.rowSpan is the saved row count.
+	json_t* dataToJson() override {
+		if (!rowSpanSaved)
+			return NULL;
+		json_t* rootJ = json_object();
+		json_object_set_new(rootJ, "rowSpan", json_integer(rowSpan));
+		return rootJ;
+	}
+
+	void dataFromJson(json_t* rootJ) override {
+		json_t* spanJ = json_object_get(rootJ, "rowSpan");
+		if (!spanJ)
+			return;
+		int rows = (int) std::lround(json_number_value(spanJ));
+		if (rows < 1)
+			rows = 1;
+		if (rows > 256)
+			rows = 256;
+		rowSpan = rows;
+		rowSpanSaved = true;
 	}
 };
 
@@ -2187,17 +3011,48 @@ struct StudioEngineerWidget : ModuleWidget {
 	std::string previousChange;
 	int contentRevision = 0;
 	int variation = 1;
-	bool permuteMode = false;
+	bool permuteMode = true;
 	bool busy = false;
 	bool apiOk = false;
+	bool expectResearch = false;
+	bool edgeDrag = false;
+	bool fixViewportSpan = false;
 
 	explicit StudioEngineerWidget(StudioEngineer* module) {
 		setModule(module);
-		box.size = Vec(PANEL_W, RACK_GRID_HEIGHT);
+		box.size.x = PANEL_W;
+		int rows = PANEL_ROWS;
+		bool saved = false;
+		if (module && module->rowSpanSaved) {
+			rows = module->rowSpan;
+			saved = true;
+		}
+		else if (module) {
+			rows = viewportFullRows();
+			fixViewportSpan = !rackViewportIsLive();
+		}
+		if (rows < 1)
+			rows = 1;
+		setRowSpan(rows);
+		// A launch happens before the rack viewport has a size. Keep that span provisional.
+		// The first live step stores it. A saved span is already final.
+		if (module && !fixViewportSpan) {
+			module->rowSpan = getRowSpan();
+			module->rowSpanSaved = true;
+			INFO("Studio Engineer widget height is %g px. The widget spans %d rows.", box.size.y, getRowSpan());
+			if (saved)
+				INFO("Studio Engineer restored the row span from module data.");
+			else
+				INFO("Studio Engineer set the row span from the full rows in the rack viewport.");
+		}
 		job = std::make_shared<Job>();
 		face = new EngineerFace;
 		addChild(face);
 		bindFace(face);
+		RowSpanDrag* edge = new RowSpanDrag;
+		edge->box.pos = Vec(0.f, std::max(0.f, box.size.y - ROW_DRAG_H));
+		edge->box.size = Vec(box.size.x, std::min(ROW_DRAG_H, box.size.y));
+		addChild(edge);
 	}
 
 	~StudioEngineerWidget() {
@@ -2319,11 +3174,17 @@ struct StudioEngineerWidget : ModuleWidget {
 		ChainStep sendStep;
 		sendStep.state = STEP_RUN;
 		sendStep.title = "Rack sends the request.";
+		line.steps.push_back(readStep);
+		line.steps.push_back(sendStep);
+		if (expectResearch) {
+			ChainStep study;
+			study.state = STEP_WAIT;
+			study.title = "Research.";
+			line.steps.push_back(study);
+		}
 		ChainStep planStep;
 		planStep.state = STEP_WAIT;
 		planStep.title = "Rack receives the plan.";
-		line.steps.push_back(readStep);
-		line.steps.push_back(sendStep);
 		line.steps.push_back(planStep);
 		pushLine(line);
 	}
@@ -2350,11 +3211,23 @@ struct StudioEngineerWidget : ModuleWidget {
 		}
 		else {
 			markSent(line);
-			if (line.steps.size() >= 3) {
-				line.steps[2].state = STEP_FAIL;
-				line.steps[2].title = "The request failed.";
-				line.steps[2].detail = detail;
-				line.steps[2].open = true;
+			for (int i = (int) line.steps.size() - 1; i >= 0; i--) {
+				if (line.steps[i].title == "Research." && line.steps[i].detail.empty())
+					line.steps.erase(line.steps.begin() + i);
+			}
+			int plan = -1;
+			for (int i = 0; i < (int) line.steps.size(); i++) {
+				if (line.steps[i].title.find("plan") != std::string::npos) {
+					plan = i;
+					break;
+				}
+			}
+			if (plan >= 0) {
+				line.steps[plan].state = STEP_FAIL;
+				line.steps[plan].title = "The request failed.";
+				line.steps[plan].detail = detail;
+				line.steps[plan].open = true;
+				line.steps.resize((size_t) plan + 1);
 			}
 		}
 		line.summary = "The request failed.";
@@ -2409,18 +3282,22 @@ struct StudioEngineerWidget : ModuleWidget {
 			return;
 		ChatLine& line = lines[index];
 		markSent(line);
-		if (line.steps.size() >= 3) {
-			line.steps[2].state = STEP_OK;
-			line.steps[2].title = "Rack received the plan.";
-			line.steps[2].detail = clipDetail(edit.explanation);
-			line.steps[2].open = !edit.explanation.empty();
+		presentResearch(line, edit.research, expectResearch);
+		int plan = -1;
+		for (int i = 0; i < (int) line.steps.size(); i++) {
+			if (line.steps[i].title.find("plan") != std::string::npos) {
+				plan = i;
+				break;
+			}
 		}
-		bool anyFail = false;
-		for (const ChainStep& step : edit.steps) {
+		if (plan >= 0) {
+			line.steps[plan].state = STEP_OK;
+			line.steps[plan].title = "Rack received the plan.";
+			line.steps[plan].detail = clipDetail(edit.explanation);
+			line.steps[plan].open = !edit.explanation.empty();
+		}
+		for (const ChainStep& step : edit.steps)
 			line.steps.push_back(step);
-			if (step.state == STEP_FAIL)
-				anyFail = true;
-		}
 		if (edit.steps.empty()) {
 			ChainStep step;
 			step.state = STEP_FAIL;
@@ -2431,16 +3308,12 @@ struct StudioEngineerWidget : ModuleWidget {
 			line.summary = "The request failed.";
 			line.summaryState = STEP_FAIL;
 		}
-		else if (anyFail && !edit.changed) {
-			line.summary = "The request failed.";
-			line.summaryState = STEP_FAIL;
-		}
 		else if (edit.changed) {
 			line.summary = "Rack changed the patch.";
 			line.summaryState = STEP_OK;
 		}
 		else {
-			line.summary = "The patch is the same.";
+			line.summary = edit.sameReason.empty() ? "No action changed the patch." : edit.sameReason;
 			line.summaryState = STEP_OK;
 		}
 		line.open = true;
@@ -2474,6 +3347,7 @@ struct StudioEngineerWidget : ModuleWidget {
 			userLine = request.empty() ? "Analyze the patch." : request;
 		}
 
+		expectResearch = permute && promptNeedsResearch(request);
 		ChatLine user;
 		user.user = true;
 		user.text = userLine;
@@ -2498,29 +3372,15 @@ struct StudioEngineerWidget : ModuleWidget {
 		if (permute) {
 			std::string previous = previousChange.empty() ? "There is no previous change." : previousChange;
 			userPrompt = string::f("Variation: %d\nFocus: %s\nPrevious change: %s\n", thisVariation, variationFocus(thisVariation), previous.c_str()) + userPrompt;
+			if (expectResearch)
+				userPrompt = "Write the research field first. Name the musical ideas. Then name the modules or the parameters those ideas become.\n" + userPrompt;
+			if (promptWantsModules(request))
+				userPrompt = "Add the new modules first. Then add cables to the new ports.\n" + userPrompt;
 		}
 
 		std::string systemPrompt;
 		if (permute) {
-			systemPrompt =
-				"You edit a VCV Rack patch. "
-				"Return one JSON object and no other text. "
-				"The JSON object has the keys explanation and actions. "
-				"explanation is plain text in short sentences. "
-				"Do not use contractions. Do not use -ing verb forms. "
-				"Use only these modals: can, will, must. "
-				"actions is an array of at most 8 objects. "
-				"Each object has the key op. "
-				"op setParam requires moduleId, param, and value. value is the display value. "
-				"op addCable requires outputModuleId, output, inputModuleId, and input. "
-				"op removeCable requires outputModuleId, output, inputModuleId, and input. "
-				"op addModule requires plugin and slug. Prefer Fundamental or Core. "
-				"Use moduleId \"new\" for the module added earlier in this array. "
-				"You must change the patch. Do not repeat the previous change. "
-				"If the user request is present, follow that request. "
-				"Use only ids, parameter names, and port names from the snapshot. "
-				"Do not invent modules or ports. "
-				"Example: {\"explanation\":\"The VCO frequency is 220 Hz.\",\"actions\":[{\"op\":\"setParam\",\"moduleId\":12,\"param\":\"Frequency\",\"value\":220}]}";
+			systemPrompt = permuteSystemPrompt(promptWantsModules(request), expectResearch);
 		}
 		else {
 			systemPrompt =
@@ -2589,7 +3449,79 @@ struct StudioEngineerWidget : ModuleWidget {
 		finishPermute(edit);
 	}
 
+	void rememberSpan() {
+		StudioEngineer* engineer = dynamic_cast<StudioEngineer*>(module);
+		if (!engineer)
+			return;
+		engineer->rowSpan = getRowSpan();
+		engineer->rowSpanSaved = true;
+	}
+
+	// moveIfBlocked slides the module when a larger span overlaps another module.
+	// A drag passes false, so the span stays at the last height that fits.
+	bool commitSpan(int rows, bool moveIfBlocked) {
+		if (rows < 1)
+			rows = 1;
+		if (rows == getRowSpan())
+			return true;
+		float oldH = box.size.y;
+		math::Vec oldPos = box.pos;
+		bool grow = rows > getRowSpan();
+		setRowSpan(rows);
+		bool placed = onRack() && APP->scene && APP->scene->rack;
+		if (placed) {
+			bool fit = APP->scene->rack->requestModulePos(this, box.pos);
+			if (!fit && grow) {
+				if (!moveIfBlocked) {
+					box.size.y = oldH;
+					box.pos = oldPos;
+					return false;
+				}
+				APP->scene->rack->setModulePosNearest(this, oldPos);
+			}
+		}
+		rememberSpan();
+		return true;
+	}
+
+	void dragSpanTo(int rows) {
+		if (commitSpan(rows, false))
+			return;
+		int current = getRowSpan();
+		if (rows == current)
+			return;
+		int dir = rows > current ? -1 : 1;
+		for (int next = rows + dir; next != current; next += dir) {
+			if (commitSpan(next, false))
+				return;
+		}
+	}
+
+	void applySavedSpan() {
+		if (edgeDrag)
+			return;
+		StudioEngineer* engineer = dynamic_cast<StudioEngineer*>(module);
+		if (!engineer || !engineer->rowSpanSaved)
+			return;
+		int rows = engineer->rowSpan;
+		if (rows < 1)
+			rows = 1;
+		if (rows != getRowSpan())
+			commitSpan(rows, true);
+	}
+
 	void step() override {
+		if (fixViewportSpan && !edgeDrag && rackViewportIsLive()) {
+			fixViewportSpan = false;
+			int rows = viewportFullRows();
+			if (rows != getRowSpan())
+				commitSpan(rows, true);
+			else
+				rememberSpan();
+			INFO("Studio Engineer widget height is %g px. The widget spans %d rows.", box.size.y, getRowSpan());
+			INFO("Studio Engineer set the row span from the full rows in the rack viewport.");
+		}
+		applySavedSpan();
 		contextLine = contextSentence(getAnalysisContext());
 		apiOk = apiSettingsValid();
 		if (job) {
@@ -2599,9 +3531,26 @@ struct StudioEngineerWidget : ModuleWidget {
 		pollJob();
 		if (face) {
 			face->box.pos = Vec();
-			face->box.size = box.size;
+			float faceH = box.size.y - ROW_DRAG_H;
+			if (faceH < 0.f)
+				faceH = 0.f;
+			face->box.size = Vec(box.size.x, faceH);
 		}
 		Widget::step();
+	}
+
+	void onHover(const HoverEvent& e) override {
+		if (module && e.pos.y >= box.size.y - ROW_DRAG_H)
+			setRowSpanCursor(true);
+		else if (!edgeDrag)
+			setRowSpanCursor(false);
+		ModuleWidget::onHover(e);
+	}
+
+	void onLeave(const LeaveEvent& e) override {
+		if (!edgeDrag)
+			setRowSpanCursor(false);
+		ModuleWidget::onLeave(e);
 	}
 
 	void draw(const DrawArgs& args) override {
@@ -2621,6 +3570,79 @@ struct StudioEngineerWidget : ModuleWidget {
 		ModuleWidget::onButton(e);
 	}
 };
+
+
+void RowSpanDrag::step() {
+	if (!parent)
+		return;
+	float h = ROW_DRAG_H;
+	if (h > parent->box.size.y)
+		h = parent->box.size.y;
+	box.pos = Vec(0.f, parent->box.size.y - h);
+	box.size = Vec(parent->box.size.x, h);
+	OpaqueWidget::step();
+}
+
+
+void RowSpanDrag::draw(const DrawArgs& args) {
+	NVGcolor color = TEXT_MUTED;
+	color.a = 0.9f;
+	float y = box.size.y - 1.f;
+	nvgBeginPath(args.vg);
+	nvgMoveTo(args.vg, 0.f, y);
+	nvgLineTo(args.vg, box.size.x, y);
+	nvgStrokeColor(args.vg, color);
+	nvgStrokeWidth(args.vg, 2.f);
+	nvgStroke(args.vg);
+}
+
+
+void RowSpanDrag::onDragStart(const DragStartEvent& e) {
+	if (e.button != GLFW_MOUSE_BUTTON_LEFT)
+		return;
+	StudioEngineerWidget* mw = dynamic_cast<StudioEngineerWidget*>(getAncestorOfType<ModuleWidget>());
+	if (!mw || !mw->getModule() || !APP->scene || !APP->scene->rack)
+		return;
+	dragging = true;
+	mw->edgeDrag = true;
+	mw->fixViewportSpan = false;
+	mw->rememberSpan();
+	originalBox = mw->box;
+	originalRows = mw->getRowSpan();
+	float edge = originalBox.pos.y + originalBox.size.y;
+	cursorFromEdge = APP->scene->rack->getMousePos().y - edge;
+	setRowSpanCursor(true);
+}
+
+
+void RowSpanDrag::onDragMove(const DragMoveEvent& e) {
+	if (!dragging || e.button != GLFW_MOUSE_BUTTON_LEFT)
+		return;
+	StudioEngineerWidget* mw = dynamic_cast<StudioEngineerWidget*>(getAncestorOfType<ModuleWidget>());
+	if (!mw || !APP->scene || !APP->scene->rack)
+		return;
+	scrollRackAtVerticalEdge();
+	float newEdge = APP->scene->rack->getMousePos().y - cursorFromEdge;
+	float height = newEdge - originalBox.pos.y;
+	int rows = (int) std::round(height / RACK_GRID_HEIGHT);
+	int limit = std::max(maxRowSpan(), originalRows);
+	if (rows < 1)
+		rows = 1;
+	if (rows > limit)
+		rows = limit;
+	mw->dragSpanTo(rows);
+	setRowSpanCursor(true);
+}
+
+
+void RowSpanDrag::onDragEnd(const DragEndEvent& e) {
+	dragging = false;
+	StudioEngineerWidget* mw = dynamic_cast<StudioEngineerWidget*>(getAncestorOfType<ModuleWidget>());
+	if (mw)
+		mw->edgeDrag = false;
+	setRowSpanCursor(false);
+	(void) e;
+}
 
 
 Model* modelStudioEngineer = createModel<StudioEngineer, StudioEngineerWidget>("StudioEngineer");

@@ -489,7 +489,14 @@ void ModuleWidget::onDragMove(const DragMoveEvent& e) {
 			// Round y coordinate to nearest rack height
 			math::Vec pos = mousePos;
 			pos.x -= internal->dragOffset.x;
-			pos.y -= RACK_GRID_HEIGHT / 2;
+			// Keep the grabbed row under the cursor. A one-row module uses the center of that row.
+			int rows = getRowSpan();
+			int grabRow = (int) std::floor(internal->dragOffset.y / RACK_GRID_HEIGHT);
+			if (grabRow < 0)
+				grabRow = 0;
+			if (grabRow >= rows)
+				grabRow = rows - 1;
+			pos.y -= ((float) grabRow + 0.5f) * RACK_GRID_HEIGHT;
 
 			if (APP->scene->rack->isSelected(this)) {
 				pos = (pos / RACK_GRID_SIZE).round() * RACK_GRID_SIZE;
@@ -1141,6 +1148,19 @@ math::Vec ModuleWidget::getGridSize() {
 
 math::Rect ModuleWidget::getGridBox() {
 	return math::Rect(getGridPosition(), getGridSize());
+}
+
+int ModuleWidget::getRowSpan() {
+	int rows = (int) std::round(box.size.y / RACK_GRID_HEIGHT);
+	if (rows < 1)
+		rows = 1;
+	return rows;
+}
+
+void ModuleWidget::setRowSpan(int rows) {
+	if (rows < 1)
+		rows = 1;
+	box.size.y = RACK_GRID_HEIGHT * (float) rows;
 }
 
 math::Vec& ModuleWidget::dragOffset() {

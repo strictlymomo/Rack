@@ -169,17 +169,19 @@ struct ModelBox : widget::OpaqueWidget {
 	void updateZoom() {
 		float zoom = std::pow(2.f, settings::browserZoom);
 
+		float gridH = RACK_GRID_HEIGHT;
 		if (previewWidget) {
 			fb->setDirty();
 			zoomWidget->setZoom(zoom);
 			box.size.x = moduleWidget->box.size.x * zoom;
+			gridH = moduleWidget->box.size.y;
 		}
 		else {
 			// Approximate size as 12HP before we know the actual size.
 			// We need a nonzero size, otherwise too many ModelBoxes will lazily render in the same frame.
 			box.size.x = 12 * RACK_GRID_WIDTH * zoom;
 		}
-		box.size.y = RACK_GRID_HEIGHT * zoom;
+		box.size.y = gridH * zoom;
 		box.size = box.size.ceil();
 	}
 

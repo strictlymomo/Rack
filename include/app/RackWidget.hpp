@@ -73,7 +73,7 @@ struct RackWidget : widget::OpaqueWidget {
 	bool requestModulePos(ModuleWidget* mw, math::Vec pos);
 	/** Moves a module to the closest non-colliding position */
 	void setModulePosNearest(ModuleWidget* mw, math::Vec pos);
-	/** Moves a module to a position, pushing other modules in the same row to the left or right, as needed. */
+	/** Moves a module to a position, pushing modules that intersect its full rectangle to the left or right. */
 	void setModulePosForce(ModuleWidget* mw, math::Vec pos);
 	/** Moves a module, contracting old module positions and pushing modules to the right as needed to fit. */
 	void setModulePosSqueeze(ModuleWidget* mw, math::Vec pos);

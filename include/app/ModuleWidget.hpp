@@ -130,6 +130,16 @@ struct ModuleWidget : widget::OpaqueWidget {
 	math::Vec getGridSize();
 	math::Rect getGridBox();
 
+	/** Rows this module occupies. One-row modules return 1.
+	The widget height is this count times RACK_GRID_HEIGHT.
+	*/
+	int getRowSpan();
+	/** Sets the widget height to `rows` times RACK_GRID_HEIGHT.
+	`rows` must be at least 1. Width stays unchanged.
+	The rack treats that full rectangle as occupied.
+	*/
+	void setRowSpan(int rows);
+
 	PRIVATE math::Vec& dragOffset();
 	PRIVATE bool& dragEnabled();
 	PRIVATE engine::Module* releaseModule();

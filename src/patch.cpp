@@ -556,8 +556,8 @@ static void appendMomoModules() {
 
 	history::ComplexAction* action = new history::ComplexAction;
 	action->name = "add module";
-	appendMomoModule(action, "StudioEngineer");
 	appendMomoModule(action, "CableList");
+	appendMomoModule(action, "StudioEngineer");
 	if (action->isEmpty())
 		delete action;
 	else

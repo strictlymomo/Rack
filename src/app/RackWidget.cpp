@@ -385,7 +385,12 @@ void RackWidget::fromJson(json_t* rootJ) {
 			pos = pos.mult(RACK_GRID_SIZE);
 		}
 		pos = pos.plus(RACK_OFFSET);
-		setModulePosForce(mw, pos);
+		// A multi-row module keeps its saved position when the rectangle is free.
+		// When the rectangle is occupied, slide the module. Do not push modules already on the rack.
+		if (mw->getRowSpan() > 1)
+			setModulePosNearest(mw, pos);
+		else
+			setModulePosForce(mw, pos);
 
 		internal->moduleContainer->addChild(mw);
 	}
@@ -659,12 +664,15 @@ void RackWidget::pasteClipboardAction() {
 void RackWidget::addModule(ModuleWidget* m) {
 	assert(m);
 
-	// Module must be 3U high and at least 1HP wide
+	// Width is at least 1HP. Height is a positive number of rows.
 	if (m->box.size.x < RACK_GRID_WIDTH / 2)
 		throw Exception("Module %s width is %g px, must be at least %g px", m->model->getFullName().c_str(), m->box.size.x, RACK_GRID_WIDTH);
 
-	if (m->box.size.y != RACK_GRID_HEIGHT)
-		throw Exception("Module %s height is %g px, must be %g px", m->model->getFullName().c_str(), m->box.size.y, RACK_GRID_HEIGHT);
+	int rowSpan = (int) std::round(m->box.size.y / RACK_GRID_HEIGHT);
+	if (rowSpan < 1 || std::abs(m->box.size.y - rowSpan * RACK_GRID_HEIGHT) > 0.5f)
+		throw Exception("Module %s height is %g px, must be a positive multiple of %g px", m->model->getFullName().c_str(), m->box.size.y, RACK_GRID_HEIGHT);
+	if (rowSpan > 1)
+		INFO("Module %s spans %d rows, height %g px", m->model->getFullName().c_str(), rowSpan, m->box.size.y);
 
 	internal->moduleContainer->addChild(m);
 
@@ -776,36 +784,35 @@ static bool compareModuleLeft(ModuleWidget* a, ModuleWidget* b) {
 	return a->getGridBox().getLeft() < b->getGridBox().getLeft();
 }
 
-void RackWidget::setModulePosForce(ModuleWidget* mw, math::Vec pos) {
-	math::Rect mwBox;
-	mwBox.pos = ((pos - RACK_OFFSET) / RACK_GRID_SIZE).round();
-	mwBox.size = mw->getGridSize();
+/** True when `grid` covers the integer row `row`. A one-row module covers only its top row. */
+static bool gridOccupiesRow(const math::Rect& grid, float row) {
+	return row >= grid.pos.y && row < grid.pos.y + grid.size.y;
+}
 
-	// Collect modules to the left and right of new pos
-	std::set<ModuleWidget*, decltype(compareModuleLeft)*> leftModules(compareModuleLeft);
-	std::set<ModuleWidget*, decltype(compareModuleLeft)*> rightModules(compareModuleLeft);
-	for (widget::Widget* w2 : internal->moduleContainer->children) {
-		ModuleWidget* mw2 = (ModuleWidget*) w2;
-		// Skip this module
+static void collectRowModules(widget::Widget* moduleContainer, ModuleWidget* mw, const math::Rect& mwBox, float row, std::set<ModuleWidget*, decltype(compareModuleLeft)*>& leftModules, std::set<ModuleWidget*, decltype(compareModuleLeft)*>& rightModules) {
+	for (widget::Widget* w2 : moduleContainer->children) {
+		ModuleWidget* mw2 = static_cast<ModuleWidget*>(w2);
 		if (mw2 == mw)
 			continue;
-		// Modules must be on the same row as pos
-		if (mw2->getGridBox().getTop() != mwBox.getTop())
+		// Every row of the real grid box is occupied, not only the top row.
+		if (!gridOccupiesRow(mw2->getGridBox(), row))
 			continue;
-		// Insert into leftModules or rightModules
 		if (mw2->getGridBox().getLeft() >= mwBox.getLeft())
 			rightModules.insert(mw2);
 		else
 			leftModules.insert(mw2);
 	}
+}
 
-	// Set module position
-	mw->setGridPosition(mwBox.pos);
+/** Push modules that intersect this row of `mwBox` to the left or the right. */
+static void shoveRow(widget::Widget* moduleContainer, ModuleWidget* mw, const math::Rect& mwBox, float row) {
+	std::set<ModuleWidget*, decltype(compareModuleLeft)*> leftModules(compareModuleLeft);
+	std::set<ModuleWidget*, decltype(compareModuleLeft)*> rightModules(compareModuleLeft);
+	collectRowModules(moduleContainer, mw, mwBox, row, leftModules, rightModules);
 
-	// Shove left modules
 	math::Vec cursor = mwBox.getTopLeft();
 	for (auto it = leftModules.rbegin(); it != leftModules.rend(); it++) {
-		ModuleWidget* mw2 = (ModuleWidget*) *it;
+		ModuleWidget* mw2 = *it;
 		math::Rect mw2Box = mw2->getGridBox();
 
 		if (mw2Box.getRight() <= cursor.x)
@@ -816,10 +823,9 @@ void RackWidget::setModulePosForce(ModuleWidget* mw, math::Vec pos) {
 		cursor.x = mw2Box.getLeft();
 	}
 
-	// Shove right modules
 	cursor = mwBox.getTopRight();
 	for (auto it = rightModules.begin(); it != rightModules.end(); it++) {
-		ModuleWidget* mw2 = (ModuleWidget*) *it;
+		ModuleWidget* mw2 = *it;
 		math::Rect mw2Box = mw2->getGridBox();
 
 		if (mw2Box.getLeft() >= cursor.x)
@@ -829,6 +835,18 @@ void RackWidget::setModulePosForce(ModuleWidget* mw, math::Vec pos) {
 		mw2->setGridPosition(mw2Box.pos);
 		cursor.x = mw2Box.getRight();
 	}
+}
+
+void RackWidget::setModulePosForce(ModuleWidget* mw, math::Vec pos) {
+	math::Rect mwBox;
+	mwBox.pos = ((pos - RACK_OFFSET) / RACK_GRID_SIZE).round();
+	mwBox.size = mw->getGridSize();
+
+	mw->setGridPosition(mwBox.pos);
+
+	int rows = std::max(1, (int) std::round(mwBox.size.y));
+	for (int i = 0; i < rows; i++)
+		shoveRow(internal->moduleContainer, mw, mwBox, mwBox.pos.y + (float) i);
 
 	updateExpanders();
 }
@@ -846,28 +864,11 @@ void RackWidget::setModulePosSqueeze(ModuleWidget* mw, math::Vec pos) {
 	updateExpanders();
 }
 
-void RackWidget::squeezeModulePos(ModuleWidget* mw, math::Vec pos) {
-	math::Rect mwBox;
-	mwBox.pos = ((pos - RACK_OFFSET) / RACK_GRID_SIZE).round();
-	mwBox.size = mw->getGridSize();
-
-	// Collect modules to the left and right of new pos
+/** Place `mw` in the gap on one row. One-row modules keep the previous squeeze rules. */
+static void squeezeGapOnRow(widget::Widget* moduleContainer, ModuleWidget* mw, math::Rect& mwBox, float row) {
 	std::set<ModuleWidget*, decltype(compareModuleLeft)*> leftModules(compareModuleLeft);
 	std::set<ModuleWidget*, decltype(compareModuleLeft)*> rightModules(compareModuleLeft);
-	for (widget::Widget* w2 : internal->moduleContainer->children) {
-		ModuleWidget* mw2 = static_cast<ModuleWidget*>(w2);
-		// Skip this module
-		if (mw2 == mw)
-			continue;
-		// Modules must be on the same row as pos
-		if (mw2->getGridBox().getTop() != mwBox.getTop())
-			continue;
-		// Insert into leftModules or rightModules
-		if (mw2->getGridBox().getLeft() >= mwBox.getLeft())
-			rightModules.insert(mw2);
-		else
-			leftModules.insert(mw2);
-	}
+	collectRowModules(moduleContainer, mw, mwBox, row, leftModules, rightModules);
 
 	ModuleWidget* leftModule = leftModules.empty() ? NULL : *leftModules.rbegin();
 	ModuleWidget* rightModule = rightModules.empty() ? NULL : *rightModules.begin();
@@ -876,72 +877,42 @@ void RackWidget::squeezeModulePos(ModuleWidget* mw, math::Vec pos) {
 	if (leftModule && rightModule && leftModule->getGridBox().getRight() + mwBox.getWidth() > rightModule->getGridBox().getLeft()) {
 		mwBox.pos.x = leftModule->getGridBox().getRight();
 
-		// Shove right modules
 		float xRight = mwBox.getRight();
 		for (auto it = rightModules.begin(); it != rightModules.end(); it++) {
-			widget::Widget* w2 = *it;
-			ModuleWidget* mw2 = static_cast<ModuleWidget*>(w2);
+			ModuleWidget* mw2 = *it;
 			math::Rect mw2Box = mw2->getGridBox();
-			// Break when module no longer needs to be shoved
 			if (mw2Box.getLeft() >= xRight)
 				break;
-			// Shove module to the right of the last module
 			math::Rect newBox = mw2Box;
 			newBox.pos.x = xRight;
 			mw2->setGridPosition(newBox.pos);
 			xRight = newBox.getRight();
 		}
 	}
-	// Place right of leftModule
 	else if (leftModule && leftModule->getGridBox().getRight() > mwBox.getLeft()) {
 		mwBox.pos.x = leftModule->getGridBox().getRight();
 	}
-	// Place left of rightModule
 	else if (rightModule && rightModule->getGridBox().getLeft() < mwBox.getRight()) {
 		mwBox.pos.x = rightModule->getGridBox().getLeft() - mwBox.getWidth();
 	}
-
-	// Commit new pos
-	mw->setGridPosition(mwBox.pos);
 }
 
-void RackWidget::unsqueezeModulePos(ModuleWidget* mw) {
-	math::Rect mwBox = mw->getGridBox();
-
-	// Collect modules to the left and right of old pos, including this module.
+static void unsqueezeRow(widget::Widget* moduleContainer, ModuleWidget* mw, const math::Rect& mwBox, float row) {
 	std::set<ModuleWidget*, decltype(compareModuleLeft)*> leftModules(compareModuleLeft);
 	std::set<ModuleWidget*, decltype(compareModuleLeft)*> rightModules(compareModuleLeft);
-	for (widget::Widget* w2 : internal->moduleContainer->children) {
-		ModuleWidget* mw2 = static_cast<ModuleWidget*>(w2);
-		// Skip this module
-		if (mw2 == mw)
-			continue;
-		// Modules must be on the same row as pos
-		if (mw2->getGridBox().getTop() != mwBox.getTop())
-			continue;
-		// Insert into leftModules or rightModules
-		if (mw2->getGridBox().getLeft() >= mwBox.getLeft())
-			rightModules.insert(mw2);
-		else
-			leftModules.insert(mw2);
-	}
+	collectRowModules(moduleContainer, mw, mwBox, row, leftModules, rightModules);
 
-	// Immediate right/left modules
 	ModuleWidget* leftModule = leftModules.empty() ? NULL : *leftModules.rbegin();
 	ModuleWidget* rightModule = rightModules.empty() ? NULL : *rightModules.begin();
 
-	// Shove right modules back to empty space left by module.
 	if (leftModule && rightModule && (leftModule != mw) && (rightModule != mw) && leftModule->getGridBox().getRight() >= mwBox.getLeft() && rightModule->getGridBox().getLeft() <= mwBox.getRight()) {
 		float xLeft = mwBox.getLeft();
 		float xRight = mwBox.getRight();
 		for (auto it = rightModules.begin(); it != rightModules.end(); it++) {
-			widget::Widget* w2 = *it;
-			ModuleWidget* mw2 = static_cast<ModuleWidget*>(w2);
+			ModuleWidget* mw2 = *it;
 			math::Rect mw2Box = mw2->getGridBox();
-			// Break when module is no longer touching
 			if (xRight < mw2Box.getLeft())
 				break;
-			// Shove module to the left
 			math::Rect newBox = mw2Box;
 			newBox.pos.x = xLeft;
 			mw2->setGridPosition(newBox.pos);
@@ -949,6 +920,27 @@ void RackWidget::unsqueezeModulePos(ModuleWidget* mw) {
 			xRight = mw2Box.getRight();
 		}
 	}
+}
+
+void RackWidget::squeezeModulePos(ModuleWidget* mw, math::Vec pos) {
+	math::Rect mwBox;
+	mwBox.pos = ((pos - RACK_OFFSET) / RACK_GRID_SIZE).round();
+	mwBox.size = mw->getGridSize();
+
+	// The top row uses the one-row squeeze rules. Lower rows of a tall module stay clear.
+	squeezeGapOnRow(internal->moduleContainer, mw, mwBox, mwBox.pos.y);
+	mw->setGridPosition(mwBox.pos);
+
+	int rows = std::max(1, (int) std::round(mwBox.size.y));
+	for (int i = 1; i < rows; i++)
+		shoveRow(internal->moduleContainer, mw, mwBox, mwBox.pos.y + (float) i);
+}
+
+void RackWidget::unsqueezeModulePos(ModuleWidget* mw) {
+	math::Rect mwBox = mw->getGridBox();
+	int rows = std::max(1, (int) std::round(mwBox.size.y));
+	for (int i = 0; i < rows; i++)
+		unsqueezeRow(internal->moduleContainer, mw, mwBox, mwBox.pos.y + (float) i);
 }
 
 void RackWidget::updateModuleOldPositions() {
