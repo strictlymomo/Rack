@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -20,8 +22,10 @@ static const float PANEL_W = 36.f * RACK_GRID_WIDTH;
 static const int PANEL_ROWS = 3;
 static const float ROW_DRAG_H = 8.f;
 static const float ICON_HIT = 24.f;
-static const int MAX_ACTIONS = 8;
-static const size_t MAX_SNAPSHOT_CHARS = 30000;
+static const int MAX_ACTIONS_PER_ROUND = 16;
+static const int MAX_TOTAL_ACTIONS = 36;
+static const int MAX_PERMUTE_ROUNDS = 5;
+static const size_t MAX_SNAPSHOT_CHARS = 45000;
 static const char* DEFAULT_API_URL = "https://api.openai.com/v1/chat/completions";
 static const char* DEFAULT_MODEL = "gpt-4o-mini";
 
@@ -50,6 +54,8 @@ struct ChainStep {
 	StepState state = STEP_WAIT;
 	std::string title;
 	std::string detail;
+	// Optional unclipped detail included when the user copies the transcript.
+	std::string fullDetail;
 	bool open = false;
 };
 
@@ -57,21 +63,47 @@ struct ChainStep {
 struct ChatLine {
 	bool user = false;
 	std::string text;
+	std::string mode;
+	std::string context;
 	bool chain = false;
 	bool open = true;
 	std::string summary;
 	StepState summaryState = STEP_RUN;
 	std::vector<ChainStep> steps;
+	std::string finalOutput;
+};
+
+
+struct ChatMessage {
+	std::string role;
+	std::string content;
 };
 
 
 struct Job {
 	std::mutex mutex;
+	std::condition_variable cv;
 	bool busy = false;
-	bool ready = false;
-	bool ok = false;
+	bool cancelled = false;
 	bool permute = false;
-	std::string text;
+
+	// Analyze completion state.
+	bool analyzeReady = false;
+	bool analyzeOk = false;
+	std::string analyzeText;
+
+	// Permute multi-round handshake between worker thread and UI thread.
+	int activeRoundSending = 0;
+	int seenRoundSending = 0;
+	bool hasPendingRound = false;
+	bool roundExecuted = false;
+	int pendingRoundNumber = 0;
+	std::string pendingRoundText;
+	bool continueNextRound = false;
+	std::string nextUserFeedback;
+	bool permuteFinished = false;
+	bool permuteFailed = false;
+	std::string permuteError;
 };
 
 
@@ -320,6 +352,66 @@ static std::string signalMermaid(const std::vector<int64_t>& contextIds, const s
 static void collectPlugins(std::vector<plugin::Plugin*>& plugins);
 
 
+static std::string quoteName(std::string name) {
+	std::string out;
+	out.reserve(name.size());
+	for (char c : name) {
+		if (c == '"' || c == '\n' || c == '\r')
+			out.push_back(' ');
+		else
+			out.push_back(c);
+	}
+	return out;
+}
+
+
+static float paramDisplayFor(engine::ParamQuantity* pq, float v) {
+	if (!pq)
+		return v;
+	float x = v;
+	if (pq->displayBase == 0.f) {
+		x = v;
+	}
+	else if (pq->displayBase < 0.f) {
+		if (v <= 0.f)
+			return NAN;
+		x = std::log(v) / std::log(-pq->displayBase);
+	}
+	else {
+		x = std::pow(pq->displayBase, v);
+	}
+	return x * pq->displayMultiplier + pq->displayOffset;
+}
+
+
+static std::string paramRangeText(engine::ParamQuantity* pq) {
+	if (!pq)
+		return "";
+	if (engine::SwitchQuantity* sq = dynamic_cast<engine::SwitchQuantity*>(pq)) {
+		if (!sq->labels.empty()) {
+			std::string out = " [options:";
+			int shown = std::min((int) sq->labels.size(), 12);
+			for (int i = 0; i < shown; i++) {
+				if (i)
+					out += ",";
+				out += " \"" + quoteName(sq->labels[i]) + "\"";
+			}
+			if ((int) sq->labels.size() > shown)
+				out += ", ...";
+			out += "]";
+			return out;
+		}
+	}
+	float minD = paramDisplayFor(pq, pq->getMinValue());
+	float maxD = paramDisplayFor(pq, pq->getMaxValue());
+	if (!std::isfinite(minD) || !std::isfinite(maxD))
+		return "";
+	if (minD > maxD)
+		std::swap(minD, maxD);
+	return string::f(" [%.4g..%.4g%s]", minD, maxD, pq->getUnit().c_str());
+}
+
+
 static std::string describeSnapshot(const std::vector<int64_t>& contextIds) {
 	if (!APP->engine || !APP->scene || !APP->scene->rack)
 		return "The rack is not available.";
@@ -403,16 +495,6 @@ static std::string describeSnapshot(const std::vector<int64_t>& contextIds) {
 			text += "This module is outside the context.\n";
 		text += module->isBypassed() ? "Bypass: on.\n" : "Bypass: off.\n";
 
-		auto quoteName = [](std::string name) {
-			std::string out;
-			for (char c : name) {
-				if (c == '"' || c == '\n' || c == '\r')
-					out.push_back(' ');
-				else
-					out.push_back(c);
-			}
-			return out;
-		};
 		text += "Output ports. Copy the id or the name.\n";
 		if (module->outputInfos.empty()) {
 			text += "None.\n";
@@ -456,7 +538,12 @@ static std::string describeSnapshot(const std::vector<int64_t>& contextIds) {
 				std::string label = pq->getLabel();
 				if (label.empty())
 					label = string::f("#%d", pq->paramId + 1);
-				text += string::f("id %d \"%s\" %s%s\n", pq->paramId, quoteName(label).c_str(), pq->getDisplayValueString().c_str(), pq->getUnit().c_str());
+				text += string::f("id %d \"%s\" %s%s%s\n",
+					pq->paramId,
+					quoteName(label).c_str(),
+					pq->getDisplayValueString().c_str(),
+					pq->getUnit().c_str(),
+					paramRangeText(pq).c_str());
 				listed++;
 			}
 		}
@@ -476,7 +563,8 @@ static std::string describeSnapshot(const std::vector<int64_t>& contextIds) {
 			std::string voltage = "no voltage";
 			if (cable->outputId >= 0 && cable->outputId < (int) cable->outputModule->outputs.size())
 				voltage = voltageText(cable->outputModule->outputs[cable->outputId]);
-			text += string::f("Module id %lld %s port id %d \"%s\" output -> module id %lld %s port id %d \"%s\" input, %s\n",
+			text += string::f("Cable id %lld: module id %lld %s port id %d \"%s\" output -> module id %lld %s port id %d \"%s\" input, %s\n",
+				(long long) cable->id,
 				(long long) cable->outputModule->id,
 				moduleTitle(cable->outputModule).c_str(),
 				cable->outputId,
@@ -492,24 +580,31 @@ static std::string describeSnapshot(const std::vector<int64_t>& contextIds) {
 
 	text += "\n" + signalMermaid(contextIds, std::vector<int64_t>()) + "\n";
 
-	std::string catalog = "\nInstalled modules you can add:\n";
+	std::string catalog = "\nInstalled modules you can add (plugin -> slug: name):\n";
 	std::vector<plugin::Plugin*> plugins;
 	collectPlugins(plugins);
 	bool catalogFull = false;
 	for (plugin::Plugin* plugin : plugins) {
 		if (!plugin || catalogFull)
 			break;
+		std::string line = plugin->slug + ": ";
+		int count = 0;
 		for (plugin::Model* model : plugin->models) {
 			if (!model || model->hidden)
 				continue;
-			std::string line = string::f("Plugin %s, name %s, slug %s.\n", plugin->slug.c_str(), model->name.c_str(), model->slug.c_str());
-			if (text.size() + catalog.size() + line.size() > MAX_SNAPSHOT_CHARS) {
+			std::string item = string::f("%s\"%s\" (%s)", count ? ", " : "", quoteName(model->name).c_str(), model->slug.c_str());
+			if (text.size() + catalog.size() + line.size() + item.size() + 4 > MAX_SNAPSHOT_CHARS) {
+				if (count)
+					catalog += line + "\n";
 				catalog += "The module list is truncated.\n";
 				catalogFull = true;
 				break;
 			}
-			catalog += line;
+			line += item;
+			count++;
 		}
+		if (!catalogFull && count > 0)
+			catalog += line + "\n";
 	}
 	text += catalog;
 	return text;
@@ -806,16 +901,6 @@ static bool temperatureDefaultOnlyError(const std::string& body) {
 }
 
 
-static void completeJob(const std::shared_ptr<Job>& job, bool permute, bool ok, const std::string& text) {
-	std::lock_guard<std::mutex> lock(job->mutex);
-	job->busy = false;
-	job->ready = true;
-	job->ok = ok;
-	job->permute = permute;
-	job->text = text;
-}
-
-
 static bool reasoningEffortRejected(const std::string& body) {
 	std::string text = string::lowercase(body);
 	if (text.find("reasoning_effort") == std::string::npos)
@@ -828,27 +913,24 @@ static bool reasoningEffortRejected(const std::string& body) {
 }
 
 
-static std::string chatRequestBody(const std::string& model, const std::string& systemPrompt, const std::string& userPrompt, bool permute, bool completionTokens, bool includeTemperature, bool lowReasoning) {
+static std::string chatRequestBody(const std::string& model, const std::vector<ChatMessage>& messages, bool permute, bool completionTokens, bool includeTemperature, bool lowReasoning) {
 	json_t* rootJ = json_object();
 	json_object_set_new(rootJ, "model", json_string(model.c_str()));
 	if (includeTemperature)
-		json_object_set_new(rootJ, "temperature", json_real(permute ? 0.9 : 0.2));
+		json_object_set_new(rootJ, "temperature", json_real(permute ? 0.85 : 0.2));
 	if (lowReasoning)
 		json_object_set_new(rootJ, "reasoning_effort", json_string("low"));
 	const char* limitField = completionTokens ? "max_completion_tokens" : "max_tokens";
-	int limit = completionTokens ? COMPLETION_TOKEN_BUDGET : (permute ? 1800 : 1000);
+	int limit = completionTokens ? COMPLETION_TOKEN_BUDGET : (permute ? 3200 : 1400);
 	json_object_set_new(rootJ, limitField, json_integer(limit));
 
 	json_t* messagesJ = json_array();
-	json_t* systemJ = json_object();
-	json_object_set_new(systemJ, "role", json_string("system"));
-	json_object_set_new(systemJ, "content", json_string(systemPrompt.c_str()));
-	json_array_append_new(messagesJ, systemJ);
-
-	json_t* userJ = json_object();
-	json_object_set_new(userJ, "role", json_string("user"));
-	json_object_set_new(userJ, "content", json_stringn(userPrompt.c_str(), userPrompt.size()));
-	json_array_append_new(messagesJ, userJ);
+	for (const ChatMessage& msg : messages) {
+		json_t* msgJ = json_object();
+		json_object_set_new(msgJ, "role", json_string(msg.role.c_str()));
+		json_object_set_new(msgJ, "content", json_stringn(msg.content.c_str(), msg.content.size()));
+		json_array_append_new(messagesJ, msgJ);
+	}
 	json_object_set_new(rootJ, "messages", messagesJ);
 
 	char* reqStr = json_dumps(rootJ, JSON_COMPACT);
@@ -861,53 +943,67 @@ static std::string chatRequestBody(const std::string& model, const std::string& 
 }
 
 
-static void storeResponse(const std::shared_ptr<Job>& job, bool permute, long httpStatus, const std::string& error, const std::string& response) {
+struct ModelCallResult {
+	bool ok = false;
+	std::string text;
+};
+
+
+static ModelCallResult parseHttpModelResponse(long httpStatus, const std::string& error, const std::string& response) {
+	ModelCallResult out;
 	if (!error.empty()) {
-		completeJob(job, permute, false, "The request failed. " + error);
-		return;
+		out.text = "The request failed. " + error;
+		return out;
 	}
 
 	json_error_t jsonError;
 	json_t* responseJ = json_loads(response.c_str(), 0, &jsonError);
 	if (!responseJ) {
-		completeJob(job, permute, false, "The response is not valid.");
-		return;
+		out.text = "The response is not valid.";
+		return out;
 	}
 	DEFER({json_decref(responseJ);});
 
 	json_t* errorJ = json_object_get(responseJ, "error");
 	if (json_is_object(errorJ)) {
 		json_t* messageJ = json_object_get(errorJ, "message");
-		std::string text = "The request failed.";
+		out.text = "The request failed.";
 		if (json_is_string(messageJ))
-			text += " " + std::string(json_string_value(messageJ));
-		completeJob(job, permute, false, text);
-		return;
+			out.text += " " + std::string(json_string_value(messageJ));
+		return out;
 	}
 	if (httpStatus >= 400) {
-		completeJob(job, permute, false, string::f("The request failed. HTTP %ld.", httpStatus));
-		return;
+		out.text = string::f("The request failed. HTTP %ld.", httpStatus);
+		return out;
 	}
 
 	std::string content = responseVisibleText(responseJ);
 	if (content.empty()) {
-		completeJob(job, permute, false, noTextMessage(responseJ));
-		return;
+		out.text = noTextMessage(responseJ);
+		return out;
 	}
-	completeJob(job, permute, true, content);
+	out.ok = true;
+	out.text = content;
+	return out;
 }
 
 
-static void requestModel(std::shared_ptr<Job> job, std::string url, std::string key, std::string model, std::string systemPrompt, std::string userPrompt, bool permute) {
+static ModelCallResult callModelOnce(
+	const std::string& url,
+	const std::string& key,
+	const std::string& model,
+	const std::vector<ChatMessage>& messages,
+	bool permute,
+	bool& completionTokens,
+	bool& includeTemperature,
+	bool& lowReasoning) {
+	ModelCallResult fail;
 	try {
-		bool completionTokens = modelUsesCompletionTokenLimit(model);
-		bool includeTemperature = !modelOmitsTemperature(model);
-		bool lowReasoning = completionTokens;
 		for (int attempt = 0; attempt < 3; attempt++) {
-			std::string body = chatRequestBody(model, systemPrompt, userPrompt, permute, completionTokens, includeTemperature, lowReasoning);
+			std::string body = chatRequestBody(model, messages, permute, completionTokens, includeTemperature, lowReasoning);
 			if (body.empty()) {
-				completeJob(job, permute, false, "The request failed.");
-				return;
+				fail.text = "The request failed.";
+				return fail;
 			}
 
 			std::map<std::string, std::string> headers;
@@ -938,16 +1034,116 @@ static void requestModel(std::shared_ptr<Job> job, std::string url, std::string 
 				if (retry)
 					continue;
 			}
-			storeResponse(job, permute, httpStatus, error, response);
-			return;
+			return parseHttpModelResponse(httpStatus, error, response);
 		}
 	}
 	catch (const std::exception&) {
-		completeJob(job, permute, false, "The request failed.");
+		fail.text = "The request failed.";
+		return fail;
 	}
 	catch (...) {
-		completeJob(job, permute, false, "The request failed.");
+		fail.text = "The request failed.";
+		return fail;
 	}
+	fail.text = "The request failed.";
+	return fail;
+}
+
+
+static void runAnalyzeWorker(std::shared_ptr<Job> job, std::string url, std::string key, std::string model, std::string systemPrompt, std::string userPrompt) {
+	bool completionTokens = modelUsesCompletionTokenLimit(model);
+	bool includeTemperature = !modelOmitsTemperature(model);
+	bool lowReasoning = completionTokens;
+	std::vector<ChatMessage> messages = {
+		{"system", systemPrompt},
+		{"user", userPrompt}
+	};
+	ModelCallResult res = callModelOnce(url, key, model, messages, false, completionTokens, includeTemperature, lowReasoning);
+	std::lock_guard<std::mutex> lock(job->mutex);
+	job->busy = false;
+	if (job->cancelled)
+		return;
+	job->analyzeReady = true;
+	job->analyzeOk = res.ok;
+	job->analyzeText = res.text;
+}
+
+
+static void runPermuteWorker(std::shared_ptr<Job> job, std::string url, std::string key, std::string model, std::string systemPrompt, std::string userPrompt) {
+	bool completionTokens = modelUsesCompletionTokenLimit(model);
+	bool includeTemperature = !modelOmitsTemperature(model);
+	bool lowReasoning = completionTokens;
+	std::vector<ChatMessage> messages = {
+		{"system", systemPrompt},
+		{"user", userPrompt}
+	};
+
+	for (int round = 1; round <= MAX_PERMUTE_ROUNDS; round++) {
+		{
+			std::lock_guard<std::mutex> lock(job->mutex);
+			if (job->cancelled) {
+				job->busy = false;
+				return;
+			}
+			job->activeRoundSending = round;
+		}
+
+		ModelCallResult res = callModelOnce(url, key, model, messages, true, completionTokens, includeTemperature, lowReasoning);
+
+		if (!res.ok) {
+			std::lock_guard<std::mutex> lock(job->mutex);
+			job->busy = false;
+			if (!job->cancelled) {
+				job->permuteFailed = true;
+				job->permuteError = res.text;
+			}
+			return;
+		}
+
+		messages.push_back({"assistant", res.text});
+
+		std::string nextFeedback;
+		bool shouldContinue = false;
+		{
+			std::unique_lock<std::mutex> lock(job->mutex);
+			if (job->cancelled) {
+				job->busy = false;
+				return;
+			}
+			job->pendingRoundNumber = round;
+			job->pendingRoundText = res.text;
+			job->hasPendingRound = true;
+			job->roundExecuted = false;
+			job->continueNextRound = false;
+			job->nextUserFeedback.clear();
+
+			job->cv.wait(lock, [&]() {
+				return job->roundExecuted || job->cancelled;
+			});
+
+			if (job->cancelled) {
+				job->busy = false;
+				return;
+			}
+			shouldContinue = job->continueNextRound;
+			nextFeedback = job->nextUserFeedback;
+		}
+
+		if (!shouldContinue || round >= MAX_PERMUTE_ROUNDS) {
+			std::lock_guard<std::mutex> lock(job->mutex);
+			job->busy = false;
+			if (!job->cancelled)
+				job->permuteFinished = true;
+			return;
+		}
+
+		messages.push_back({"user", nextFeedback});
+	}
+
+	std::lock_guard<std::mutex> lock(job->mutex);
+	job->busy = false;
+	if (!job->cancelled)
+		job->permuteFinished = true;
 }
 
 
@@ -968,44 +1164,65 @@ static json_t* jsonPick(json_t* object, const char* a, const char* b = NULL, con
 }
 
 
-static bool parseModuleRef(json_t* value, int64_t* id, bool* isNew) {
-	*id = -1;
-	*isNew = false;
+struct ModuleRef {
+	bool valid = false;
+	bool isNew = false;
+	int64_t id = -1;
+	std::string alias;
+	std::string raw;
+};
+
+
+static ModuleRef parseModuleRef(json_t* value) {
+	ModuleRef ref;
 	if (!value)
-		return false;
+		return ref;
 	if (json_is_string(value)) {
 		std::string text = string::trim(json_string_value(value));
+		ref.raw = text;
+		if (text.empty())
+			return ref;
 		std::string lower = string::lowercase(text);
 		if (lower == "new") {
-			*isNew = true;
-			*id = 0;
-			return true;
+			ref.valid = true;
+			ref.isNew = true;
+			ref.id = 0;
+			return ref;
 		}
 		if (lower.size() > 3 && lower.compare(0, 3, "new") == 0) {
 			char* end = NULL;
 			long index = std::strtol(lower.c_str() + 3, &end, 10);
 			if (end && end != lower.c_str() + 3 && *end == '\0' && index >= 1) {
-				*isNew = true;
-				*id = (int64_t) index;
-				return true;
+				ref.valid = true;
+				ref.isNew = true;
+				ref.id = (int64_t) index;
+				return ref;
 			}
 		}
 		char* end = NULL;
 		long long number = std::strtoll(text.c_str(), &end, 10);
-		if (!end || end == text.c_str() || *end != '\0')
-			return false;
-		*id = (int64_t) number;
-		return true;
+		if (end && end != text.c_str() && *end == '\0') {
+			ref.valid = true;
+			ref.id = (int64_t) number;
+			return ref;
+		}
+		ref.valid = true;
+		ref.alias = lower;
+		return ref;
 	}
 	if (json_is_integer(value)) {
-		*id = (int64_t) json_integer_value(value);
-		return true;
+		ref.valid = true;
+		ref.id = (int64_t) json_integer_value(value);
+		ref.raw = string::f("%lld", (long long) ref.id);
+		return ref;
 	}
 	if (json_is_real(value)) {
-		*id = (int64_t) std::llround(json_real_value(value));
-		return true;
+		ref.valid = true;
+		ref.id = (int64_t) std::llround(json_real_value(value));
+		ref.raw = string::f("%lld", (long long) ref.id);
+		return ref;
 	}
-	return false;
+	return ref;
 }
 
 
@@ -1359,21 +1576,60 @@ static plugin::Model* findInstalledModel(const std::string& pluginSlug, const st
 }
 
 
-static engine::Module* resolveModule(int64_t id, bool isNew, const std::vector<int64_t>& addedIds) {
-	if (!APP->engine)
-		return NULL;
-	if (isNew) {
-		if (addedIds.empty())
-			return NULL;
-		if (id <= 0)
-			return APP->engine->getModule(addedIds.back());
-		if (id > (int64_t) addedIds.size())
-			return NULL;
-		return APP->engine->getModule(addedIds[(size_t) id - 1]);
+struct PermuteRunState {
+	history::ComplexAction* complex = NULL;
+	std::vector<int64_t> contextIds;
+	std::vector<int64_t> addedIds;
+	std::map<std::string, int64_t> aliases;
+	std::string combinedSummary;
+	std::string lastSameReason;
+	int totalApplied = 0;
+	int totalFailures = 0;
+	int roundsCompleted = 0;
+	bool expectResearch = false;
+	bool researchShown = false;
+	int64_t selfModuleId = -1;
+
+	void reset() {
+		if (complex) {
+			delete complex;
+			complex = NULL;
+		}
+		contextIds.clear();
+		addedIds.clear();
+		aliases.clear();
+		combinedSummary.clear();
+		lastSameReason.clear();
+		totalApplied = 0;
+		totalFailures = 0;
+		roundsCompleted = 0;
+		expectResearch = false;
+		researchShown = false;
 	}
-	if (id < 0)
+};
+
+
+static engine::Module* resolveModule(const ModuleRef& ref, const PermuteRunState& run) {
+	if (!ref.valid || !APP->engine)
 		return NULL;
-	return APP->engine->getModule(id);
+	if (!ref.alias.empty()) {
+		auto it = run.aliases.find(ref.alias);
+		if (it != run.aliases.end())
+			return APP->engine->getModule(it->second);
+		return NULL;
+	}
+	if (ref.isNew) {
+		if (run.addedIds.empty())
+			return NULL;
+		if (ref.id <= 0)
+			return APP->engine->getModule(run.addedIds.back());
+		if (ref.id > (int64_t) run.addedIds.size())
+			return NULL;
+		return APP->engine->getModule(run.addedIds[(size_t) ref.id - 1]);
+	}
+	if (ref.id < 0)
+		return NULL;
+	return APP->engine->getModule(ref.id);
 }
 
 
@@ -1432,52 +1688,7 @@ static math::Vec placeNearContext(ModuleWidget* widget, const std::vector<int64_
 }
 
 
-struct EditResult {
-	std::string text;
-	std::string summary;
-	std::string explanation;
-	std::string research;
-	std::string sameReason;
-	bool changed = false;
-	std::vector<ChainStep> steps;
-};
-
-
-static void pushFail(EditResult& result, std::vector<std::string>& rejects, const std::string& title, const std::string& detail = "") {
-	rejects.emplace_back(title);
-	ChainStep step;
-	step.state = STEP_FAIL;
-	step.title = title;
-	step.detail = detail;
-	step.open = !detail.empty();
-	result.steps.push_back(step);
-}
-
-
-static void pushOk(EditResult& result, std::vector<std::string>& changes, const std::string& title, const std::string& detail = "") {
-	changes.emplace_back(title);
-	result.summary += title + " ";
-	ChainStep step;
-	step.state = STEP_OK;
-	step.title = title;
-	step.detail = detail;
-	step.open = !detail.empty();
-	result.steps.push_back(step);
-}
-
-
-static void pushNote(EditResult& result, std::vector<std::string>& notes, const std::string& title, const std::string& detail = "") {
-	notes.emplace_back(title);
-	ChainStep step;
-	step.state = STEP_OK;
-	step.title = title;
-	step.detail = detail;
-	step.open = !detail.empty();
-	result.steps.push_back(step);
-}
-
-
-static std::string realPortLines(engine::Module* module) {
+static std::string realPortLines(engine::Module* module, bool onlyInput = false, bool onlyOutput = false) {
 	if (!module)
 		return "The module is missing.\n";
 	std::string text;
@@ -1488,14 +1699,16 @@ static std::string realPortLines(engine::Module* module) {
 			text += "None.\n";
 			return;
 		}
-		int shown = std::min((int) infos.size(), 24);
+		int shown = std::min((int) infos.size(), 48);
 		for (int i = 0; i < shown; i++)
-			text += string::f("id %d %s.\n", i, portName(module, input, i).c_str());
+			text += string::f("  id %d \"%s\"\n", i, quoteName(portName(module, input, i)).c_str());
 		if ((int) infos.size() > shown)
-			text += "The port list is truncated.\n";
+			text += string::f("  ... (%d more ports)\n", (int) infos.size() - shown);
 	};
-	list(false);
-	list(true);
+	if (!onlyInput)
+		list(false);
+	if (!onlyOutput)
+		list(true);
 	return text;
 }
 
@@ -1508,9 +1721,17 @@ static std::string realParamLines(engine::Module* module) {
 	for (engine::ParamQuantity* pq : module->paramQuantities) {
 		if (!pq)
 			continue;
-		text += string::f("id %d %s.\n", pq->paramId, pq->getLabel().c_str());
-		if (++shown >= 24) {
-			text += "The parameter list is truncated.\n";
+		std::string label = pq->getLabel();
+		if (label.empty())
+			label = string::f("#%d", pq->paramId + 1);
+		text += string::f("  id %d \"%s\" current=%s%s%s\n",
+			pq->paramId,
+			quoteName(label).c_str(),
+			pq->getDisplayValueString().c_str(),
+			pq->getUnit().c_str(),
+			paramRangeText(pq).c_str());
+		if (++shown >= 48) {
+			text += "  The parameter list is truncated.\n";
 			break;
 		}
 	}
@@ -1520,19 +1741,124 @@ static std::string realParamLines(engine::Module* module) {
 }
 
 
-static std::string portMissDetail(engine::Module* outputModule, const std::string& outputLabel, int outputId, engine::Module* inputModule, const std::string& inputLabel, int inputId) {
-	std::string detail = "Rack skips this action.\n";
+static std::string moduleInspectionForModel(engine::Module* module, const std::string& refAlias) {
+	if (!module)
+		return "";
+	std::string text = string::f("Added moduleId %lld (%s)", (long long) module->id, moduleTitle(module).c_str());
+	if (!refAlias.empty())
+		text += string::f(" [ref=\"%s\"]", refAlias.c_str());
+	if (module->model && module->model->plugin)
+		text += string::f(" [plugin=%s, slug=%s]", module->model->plugin->slug.c_str(), module->model->slug.c_str());
+	text += ":\n";
+	text += realPortLines(module);
+	text += realParamLines(module);
+	return text;
+}
+
+
+static std::string moduleBriefSummary(engine::Module* module) {
+	if (!module)
+		return "";
+	std::string pluginSlug = (module->model && module->model->plugin) ? module->model->plugin->slug : "";
+	std::string modelSlug = module->model ? module->model->slug : "";
+	int inputs = (int) module->inputInfos.size();
+	int outputs = (int) module->outputInfos.size();
+	int params = 0;
+	for (engine::ParamQuantity* pq : module->paramQuantities) {
+		if (pq)
+			params++;
+	}
+	return string::f("Module id %lld (%s/%s). %d inputs, %d outputs, %d parameters.",
+		(long long) module->id,
+		pluginSlug.c_str(),
+		modelSlug.c_str(),
+		inputs,
+		outputs,
+		params);
+}
+
+
+static std::string activeModulesHint(const PermuteRunState& run) {
+	if (!APP->scene || !APP->scene->rack)
+		return "";
+	std::string out = "Valid modules on the rack:\n";
+	int shown = 0;
+	for (ModuleWidget* mw : APP->scene->rack->getModules()) {
+		engine::Module* m = mw ? mw->getModule() : NULL;
+		if (!m)
+			continue;
+		out += string::f("  id %lld (%s)\n", (long long) m->id, moduleTitle(m).c_str());
+		if (++shown >= 40)
+			break;
+	}
+	if (!run.aliases.empty()) {
+		out += "Defined ref aliases:\n";
+		for (const auto& kv : run.aliases)
+			out += string::f("  \"%s\" -> moduleId %lld\n", kv.first.c_str(), (long long) kv.second);
+	}
+	return out;
+}
+
+
+static std::string matchingInstalledModelsHint(const std::string& pluginSlug, const std::string& modelSlug) {
+	std::vector<plugin::Plugin*> all;
+	collectPlugins(all);
+	std::string wantPlugin = compactKey(pluginSlug);
+	std::string wantModel = compactKey(modelSlug);
+	std::string out;
+	int shown = 0;
+	for (plugin::Plugin* p : all) {
+		if (!p)
+			continue;
+		bool pMatch = wantPlugin.empty() || compactKey(p->slug).find(wantPlugin) != std::string::npos || compactKey(p->name).find(wantPlugin) != std::string::npos;
+		for (plugin::Model* m : p->models) {
+			if (!m || m->hidden)
+				continue;
+			bool mMatch = !wantModel.empty() && (compactKey(m->slug).find(wantModel) != std::string::npos || compactKey(m->name).find(wantModel) != std::string::npos);
+			if (!pMatch && !mMatch)
+				continue;
+			if (wantPlugin.empty() && !mMatch)
+				continue;
+			if (out.empty())
+				out = "Candidate installed modules:\n";
+			out += string::f("  plugin=\"%s\", slug=\"%s\", name=\"%s\"\n", p->slug.c_str(), m->slug.c_str(), quoteName(m->name).c_str());
+			if (++shown >= 16)
+				return out;
+		}
+	}
+	return out;
+}
+
+
+static bool moduleHasAnyCable(int64_t moduleId) {
+	if (!APP->scene || !APP->scene->rack)
+		return false;
+	for (CableWidget* cw : APP->scene->rack->getCompleteCables()) {
+		engine::Cable* c = cw ? cw->cable : NULL;
+		if (!c || !c->outputModule || !c->inputModule)
+			continue;
+		if (c->outputModule->id == moduleId || c->inputModule->id == moduleId)
+			return true;
+	}
+	return false;
+}
+
+
+static std::string portMissDiagnostic(engine::Module* outputModule, const std::string& outputLabel, int outputId, engine::Module* inputModule, const std::string& inputLabel, int inputId) {
+	std::string detail;
 	if (outputId < 0 && outputModule) {
-		detail += "The output name is not on " + moduleLabel(outputModule) + ".\n";
-		if (!outputLabel.empty())
-			detail += "The request name is " + outputLabel + ".\n";
-		detail += realPortLines(outputModule);
+		detail += string::f("Module %lld (%s) has no output port \"%s\".\n",
+			(long long) outputModule->id,
+			moduleTitle(outputModule).c_str(),
+			outputLabel.c_str());
+		detail += realPortLines(outputModule, false, true);
 	}
 	if (inputId < 0 && inputModule) {
-		detail += "The input name is not on " + moduleLabel(inputModule) + ".\n";
-		if (!inputLabel.empty())
-			detail += "The request name is " + inputLabel + ".\n";
-		detail += realPortLines(inputModule);
+		detail += string::f("Module %lld (%s) has no input port \"%s\".\n",
+			(long long) inputModule->id,
+			moduleTitle(inputModule).c_str(),
+			inputLabel.c_str());
+		detail += realPortLines(inputModule, true, false);
 	}
 	return detail;
 }
@@ -1561,69 +1887,133 @@ static bool assignDisplayValue(engine::ParamQuantity* pq, json_t* valueJ) {
 }
 
 
-static EditResult applyPermutation(const std::string& modelText, const std::vector<int64_t>& contextIds) {
-	EditResult result;
+struct RoundResult {
+	int roundNumber = 1;
+	bool parseError = false;
+	bool modelDone = true;
+	bool hasUnwiredAddedModules = false;
+	bool shouldContinue = false;
+	std::string continueReason;
+	int appliedCount = 0;
+	int failedCount = 0;
+	std::string research;
+	std::string explanation;
+	std::string feedbackForModel;
+	std::vector<ChainStep> steps;
+};
+
+
+static void pushRoundFail(RoundResult& result, const std::string& title, const std::string& uiDetail, const std::string& modelDiag) {
+	result.failedCount++;
+	ChainStep step;
+	step.state = STEP_FAIL;
+	step.title = title;
+	step.detail = uiDetail;
+	step.fullDetail = modelDiag.empty() ? uiDetail : (uiDetail.empty() ? modelDiag : (uiDetail + "\n" + modelDiag));
+	step.open = false;
+	result.steps.push_back(step);
+}
+
+
+static void pushRoundOk(RoundResult& result, PermuteRunState& run, const std::string& title, const std::string& uiDetail = "", const std::string& fullDetail = "") {
+	run.combinedSummary += title + " ";
+	ChainStep step;
+	step.state = STEP_OK;
+	step.title = title;
+	step.detail = uiDetail;
+	step.fullDetail = fullDetail;
+	step.open = false;
+	result.steps.push_back(step);
+}
+
+
+static void pushRoundNote(RoundResult& result, const std::string& title, const std::string& uiDetail = "", const std::string& fullDetail = "") {
+	ChainStep step;
+	step.state = STEP_OK;
+	step.title = title;
+	step.detail = uiDetail;
+	step.fullDetail = fullDetail;
+	step.open = false;
+	result.steps.push_back(step);
+}
+
+
+static RoundResult executePermuteRound(const std::string& modelText, int roundNumber, PermuteRunState& run) {
+	RoundResult result;
+	result.roundNumber = roundNumber;
+	run.roundsCompleted = roundNumber;
+
+	std::string feedback = string::f("Round %d execution report:\n", roundNumber);
 	std::string jsonText = extractJsonObject(modelText);
 	json_error_t error;
 	json_t* rootJ = jsonText.empty() ? NULL : json_loads(jsonText.c_str(), 0, &error);
 	if (!rootJ) {
+		result.parseError = true;
+		result.modelDone = false;
 		std::string fallback = redactKey(string::trim(modelText));
 		if (fallback.size() > 1200)
 			fallback.resize(1200);
 		result.explanation = fallback;
-		result.sameReason = "No action changed the patch. The response is not valid.";
-		ChainStep step;
-		step.state = STEP_FAIL;
-		step.title = "The response is not valid.";
-		step.detail = "The response has no actions.";
-		step.open = true;
-		result.steps.push_back(step);
-		result.text = result.sameReason + "\n\n" + signalMermaid(contextIds, std::vector<int64_t>());
+		pushRoundFail(result, "The response is not valid.", "Rack skips this response.", "JSON parse error: return strictly one JSON object with keys explanation, actions, and done.");
+		feedback += "ERROR: Your response was not a valid JSON object. Return strictly one JSON object with keys explanation, actions, and done (no extra text outside JSON).\n";
+		result.feedbackForModel = feedback;
+		result.shouldContinue = roundNumber < MAX_PERMUTE_ROUNDS;
+		result.continueReason = "error";
+		run.totalFailures++;
 		return result;
 	}
 	DEFER({json_decref(rootJ);});
 
-	std::string explanation;
-	json_t* explanationJ = jsonPick(rootJ, "explanation", "summary", "message");
+	json_t* explanationJ = jsonPick(rootJ, "explanation", "plan", "summary");
+	if (!explanationJ)
+		explanationJ = json_object_get(rootJ, "message");
 	if (json_is_string(explanationJ))
-		explanation = redactKey(json_string_value(explanationJ));
+		result.explanation = redactKey(string::trim(json_string_value(explanationJ)));
+
 	json_t* researchJ = jsonPick(rootJ, "research", "study", "technique");
 	if (json_is_string(researchJ))
 		result.research = redactKey(string::trim(json_string_value(researchJ)));
-	result.explanation = explanation;
+
+	json_t* doneJ = json_object_get(rootJ, "done");
+	if (json_is_boolean(doneJ))
+		result.modelDone = json_boolean_value(doneJ);
+	else
+		result.modelDone = true;
 
 	json_t* actionsJ = jsonPick(rootJ, "actions", "edits", "commands");
 	if (!json_is_array(actionsJ)) {
-		result.sameReason = "No action changed the patch. The response has no actions.";
-		ChainStep same;
-		same.state = STEP_OK;
-		same.title = "No action changed the patch.";
-		same.detail = "The response has no actions.";
-		same.open = true;
-		result.steps.push_back(same);
-		result.text = result.sameReason + "\n\n" + signalMermaid(contextIds, std::vector<int64_t>());
+		pushRoundFail(result, "The response has no actions.", "Rack skips this response.", "Missing or non-array actions field.");
+		feedback += "ERROR: Your JSON object must include an \"actions\" array.\n";
+		result.feedbackForModel = feedback;
+		result.shouldContinue = roundNumber < MAX_PERMUTE_ROUNDS && run.totalApplied < MAX_TOTAL_ACTIONS;
+		result.continueReason = "error";
+		run.totalFailures++;
 		return result;
 	}
 
-	bool truncated = json_array_size(actionsJ) > MAX_ACTIONS;
-	size_t limit = std::min((size_t) MAX_ACTIONS, json_array_size(actionsJ));
-	history::ComplexAction* complex = new history::ComplexAction;
-	complex->name = "permute patch";
-	std::vector<int64_t> addedIds;
-	std::vector<std::string> changes;
-	std::vector<std::string> rejects;
-	std::vector<std::string> notes;
-	int applied = 0;
+	int remainingBudget = std::max(0, MAX_TOTAL_ACTIONS - run.totalApplied);
+	size_t maxThisRound = (size_t) std::min(MAX_ACTIONS_PER_ROUND, remainingBudget);
+	size_t totalInJson = json_array_size(actionsJ);
+	bool truncated = totalInJson > maxThisRound;
+	size_t limit = std::min(maxThisRound, totalInJson);
+
+	std::string okLog;
+	std::string failLog;
+	std::string addedDetails;
 
 	for (size_t i = 0; i < limit; i++) {
 		json_t* actionJ = json_array_get(actionsJ, i);
 		if (!json_is_object(actionJ)) {
-			pushFail(result, rejects, "One action is not valid.");
+			std::string diag = string::f("Action %zu: not a JSON object.", i);
+			pushRoundFail(result, "One action is not valid.", "Rack skips this action.", diag);
+			failLog += "- " + diag + "\n";
 			continue;
 		}
 		json_t* opJ = jsonPick(actionJ, "op", "type", "action");
 		if (!json_is_string(opJ)) {
-			pushFail(result, rejects, "One action is not valid.");
+			std::string diag = string::f("Action %zu: missing \"op\" field.", i);
+			pushRoundFail(result, "One action is not valid.", "Rack skips this action.", diag);
+			failLog += "- " + diag + "\n";
 			continue;
 		}
 		std::string op = string::lowercase(json_string_value(opJ));
@@ -1633,34 +2023,43 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 
 		try {
 			if (op == "setparam" || op == "param") {
-				int64_t moduleId = -1;
-				bool isNew = false;
-				if (!parseModuleRef(jsonPick(actionJ, "moduleId", "module", "id"), &moduleId, &isNew)) {
-					pushFail(result, rejects, "A module is missing.");
-					continue;
-				}
-				engine::Module* module = resolveModule(moduleId, isNew, addedIds);
+				ModuleRef mref = parseModuleRef(jsonPick(actionJ, "moduleId", "module", "id"));
+				engine::Module* module = resolveModule(mref, run);
 				if (!module) {
-					pushFail(result, rejects, "A module is missing.");
+					std::string diag = string::f("Action %zu (setParam): module \"%s\" not found.\n%s", i, mref.raw.c_str(), activeModulesHint(run).c_str());
+					pushRoundFail(result, "A module is missing.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
-				std::string paramText = jsonTextValue(jsonPick(actionJ, "param", "parameter", "name"));
+				json_t* paramJ = jsonPick(actionJ, "param", "paramId", "parameter");
+				if (!paramJ)
+					paramJ = json_object_get(actionJ, "name");
+				std::string paramText = jsonTextValue(paramJ);
 				int paramId = findParamId(module, paramText);
 				if (paramId < 0 || paramId >= (int) module->paramQuantities.size() || !module->paramQuantities[paramId]) {
 					std::string title = paramId == -2 ? "The parameter name is not unique." : "A parameter is missing.";
-					pushFail(result, rejects, title, "Rack skips this action.\n" + realParamLines(module));
+					std::string diag = string::f("Action %zu (setParam): module %lld (%s) has no unique parameter \"%s\".\n%s",
+						i, (long long) module->id, moduleTitle(module).c_str(), paramText.c_str(), realParamLines(module).c_str());
+					pushRoundFail(result, title, "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
 				engine::ParamQuantity* pq = module->getParamQuantity(paramId);
 				if (!pq) {
-					pushFail(result, rejects, "A parameter is missing.", "Rack skips this action.\n" + realParamLines(module));
+					std::string diag = string::f("Action %zu (setParam): parameter id %d missing on module %lld (%s).\n%s",
+						i, paramId, (long long) module->id, moduleTitle(module).c_str(), realParamLines(module).c_str());
+					pushRoundFail(result, "A parameter is missing.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
 				float oldValue = pq->getImmediateValue();
 				std::string oldShown = pq->getDisplayValueString() + pq->getUnit();
 				json_t* valueJ = jsonPick(actionJ, "value", "display", "text");
 				if (!assignDisplayValue(pq, valueJ)) {
-					pushFail(result, rejects, "A parameter value is missing.", "Rack skips this action.\n" + realParamLines(module));
+					std::string diag = string::f("Action %zu (setParam): missing or invalid value for module %lld (%s) param id %d \"%s\".\n%s",
+						i, (long long) module->id, moduleTitle(module).c_str(), paramId, pq->getLabel().c_str(), realParamLines(module).c_str());
+					pushRoundFail(result, "A parameter value is missing.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
 				float newValue = pq->getImmediateValue();
@@ -1670,7 +2069,9 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 				std::string detail = "The old value is " + oldShown + ".\nThe new value is " + newShown + ".\n" + string::f("The parameter id is %d.", paramId);
 				std::string label = pq->getLabel();
 				if (std::fabs(newValue - oldValue) <= tolerance && oldShown == newShown) {
-					pushNote(result, notes, "The " + moduleLabel(module) + " " + label + " stays at " + oldShown + ".", detail);
+					pushRoundNote(result, "The " + moduleLabel(module) + " " + label + " stays at " + oldShown + ".", detail);
+					okLog += string::f("- Action %zu (setParam): module %lld (%s) param %d \"%s\" stayed at %s (no change).\n",
+						i, (long long) module->id, moduleTitle(module).c_str(), paramId, label.c_str(), oldShown.c_str());
 					continue;
 				}
 				history::ParamChange* change = new history::ParamChange;
@@ -1678,45 +2079,74 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 				change->paramId = paramId;
 				change->oldValue = oldValue;
 				change->newValue = newValue;
-				complex->push(change);
-				pushOk(result, changes, "The " + moduleLabel(module) + " " + label + " changes from " + oldShown + " to " + newShown + ".", detail);
-				applied++;
+				run.complex->push(change);
+				pushRoundOk(result, run, "The " + moduleLabel(module) + " " + label + " changes from " + oldShown + " to " + newShown + ".", detail);
+				okLog += string::f("- Action %zu (setParam): module %lld (%s) param %d \"%s\": %s -> %s.\n",
+					i, (long long) module->id, moduleTitle(module).c_str(), paramId, label.c_str(), oldShown.c_str(), newShown.c_str());
+				result.appliedCount++;
+				run.totalApplied++;
 			}
 			else if (op == "addcable" || op == "connect" || op == "cable") {
-				int64_t outputModuleId = -1;
-				int64_t inputModuleId = -1;
-				bool outputNew = false;
-				bool inputNew = false;
-				if (!parseModuleRef(jsonPick(actionJ, "outputModuleId", "fromModule", "outputModule"), &outputModuleId, &outputNew)
-					|| !parseModuleRef(jsonPick(actionJ, "inputModuleId", "toModule", "inputModule"), &inputModuleId, &inputNew)) {
-					pushFail(result, rejects, "A module is missing.");
-					continue;
-				}
-				engine::Module* outputModule = resolveModule(outputModuleId, outputNew, addedIds);
-				engine::Module* inputModule = resolveModule(inputModuleId, inputNew, addedIds);
+				ModuleRef outRef = parseModuleRef(jsonPick(actionJ, "outputModuleId", "fromModule", "outputModule"));
+				ModuleRef inRef = parseModuleRef(jsonPick(actionJ, "inputModuleId", "toModule", "inputModule"));
+				engine::Module* outputModule = resolveModule(outRef, run);
+				engine::Module* inputModule = resolveModule(inRef, run);
 				if (!outputModule || !inputModule) {
-					pushFail(result, rejects, "A module is missing.");
+					std::string diag = string::f("Action %zu (addCable): module not found (outputModule=\"%s\", inputModule=\"%s\").\n%s",
+						i, outRef.raw.c_str(), inRef.raw.c_str(), activeModulesHint(run).c_str());
+					pushRoundFail(result, "A module is missing.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
-				std::string outputLabel = jsonTextValue(jsonPick(actionJ, "output", "outputPort", "from"));
-				std::string inputLabel = jsonTextValue(jsonPick(actionJ, "input", "inputPort", "to"));
+				json_t* outPortJ = jsonPick(actionJ, "output", "outputPort", "from");
+				if (!outPortJ)
+					outPortJ = json_object_get(actionJ, "outputPortId");
+				json_t* inPortJ = jsonPick(actionJ, "input", "inputPort", "to");
+				if (!inPortJ)
+					inPortJ = json_object_get(actionJ, "inputPortId");
+				std::string outputLabel = jsonTextValue(outPortJ);
+				std::string inputLabel = jsonTextValue(inPortJ);
 				int outputId = findPortId(outputModule, false, outputLabel);
 				int inputId = findPortId(inputModule, true, inputLabel);
 				if (outputId < 0 || inputId < 0) {
-					pushFail(result, rejects, "A port is missing.", portMissDetail(outputModule, outputLabel, outputId, inputModule, inputLabel, inputId));
+					std::string diag = string::f("Action %zu (addCable): port not found.\n%s",
+						i, portMissDiagnostic(outputModule, outputLabel, outputId, inputModule, inputLabel, inputId).c_str());
+					pushRoundFail(result, "A port is missing.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
 				bool exists = false;
+				std::vector<CableWidget*> existingOnInput;
 				for (CableWidget* widget : APP->scene->rack->getCompleteCables()) {
-					engine::Cable* cable = widget->cable;
+					engine::Cable* cable = widget ? widget->cable : NULL;
 					if (!cable)
 						continue;
-					if (cable->outputModule == outputModule && cable->outputId == outputId && cable->inputModule == inputModule && cable->inputId == inputId)
+					if (cable->outputModule == outputModule && cable->outputId == outputId && cable->inputModule == inputModule && cable->inputId == inputId) {
 						exists = true;
+						break;
+					}
+					if (cable->inputModule == inputModule && cable->inputId == inputId)
+						existingOnInput.push_back(widget);
 				}
 				if (exists) {
-					pushNote(result, notes, "The cable is already on the rack.");
+					pushRoundNote(result, "The cable is already on the rack.");
+					okLog += string::f("- Action %zu (addCable): cable %lld:%d -> %lld:%d already exists.\n",
+						i, (long long) outputModule->id, outputId, (long long) inputModule->id, inputId);
 					continue;
+				}
+				std::string replacedNote;
+				for (CableWidget* oldCw : existingOnInput) {
+					engine::Cable* oldC = oldCw->cable;
+					if (oldC && oldC->outputModule && oldC->inputModule) {
+						replacedNote += string::f("Rack replaced the cable from %s %s.\n",
+							moduleLabel(oldC->outputModule).c_str(),
+							portName(oldC->outputModule, false, oldC->outputId).c_str());
+					}
+					history::CableRemove* rm = new history::CableRemove;
+					rm->setCable(oldCw);
+					run.complex->push(rm);
+					APP->scene->rack->removeCable(oldCw);
+					delete oldCw;
 				}
 				engine::Cable* cable = new engine::Cable;
 				cable->outputModule = outputModule;
@@ -1732,80 +2162,130 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 					APP->engine->removeCable(cable);
 					delete cable;
 					delete widget;
-					pushFail(result, rejects, "A port is missing.", portMissDetail(outputModule, outputLabel, -1, inputModule, inputLabel, -1));
+					std::string diag = string::f("Action %zu (addCable): Rack rejected cable widget for %lld:%d -> %lld:%d.\n%s",
+						i, (long long) outputModule->id, outputId, (long long) inputModule->id, inputId,
+						portMissDiagnostic(outputModule, outputLabel, -1, inputModule, inputLabel, -1).c_str());
+					pushRoundFail(result, "A port is missing.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
 				widget->color = APP->scene->rack->getNextCableColor();
 				APP->scene->rack->addCable(widget);
 				history::CableAdd* add = new history::CableAdd;
 				add->setCable(widget);
-				complex->push(add);
-				pushOk(result, changes, "A cable connects " + moduleLabel(outputModule) + " " + portName(outputModule, false, outputId) + " to " + moduleLabel(inputModule) + " " + portName(inputModule, true, inputId) + ".");
-				applied++;
+				run.complex->push(add);
+				std::string title = "A cable connects " + moduleLabel(outputModule) + " " + portName(outputModule, false, outputId) + " to " + moduleLabel(inputModule) + " " + portName(inputModule, true, inputId) + ".";
+				pushRoundOk(result, run, title, string::trim(replacedNote));
+				okLog += string::f("- Action %zu (addCable): connected %lld (%s) out %d \"%s\" -> %lld (%s) in %d \"%s\"%s.\n",
+					i,
+					(long long) outputModule->id, moduleTitle(outputModule).c_str(), outputId, portName(outputModule, false, outputId).c_str(),
+					(long long) inputModule->id, moduleTitle(inputModule).c_str(), inputId, portName(inputModule, true, inputId).c_str(),
+					existingOnInput.empty() ? "" : " (replaced existing input cable)");
+				result.appliedCount++;
+				run.totalApplied++;
 			}
 			else if (op == "removecable" || op == "disconnect") {
-				int64_t outputModuleId = -1;
-				int64_t inputModuleId = -1;
-				bool outputNew = false;
-				bool inputNew = false;
-				if (!parseModuleRef(jsonPick(actionJ, "outputModuleId", "fromModule", "outputModule"), &outputModuleId, &outputNew)
-					|| !parseModuleRef(jsonPick(actionJ, "inputModuleId", "toModule", "inputModule"), &inputModuleId, &inputNew)) {
-					pushFail(result, rejects, "A module is missing.");
-					continue;
-				}
-				engine::Module* outputModule = resolveModule(outputModuleId, outputNew, addedIds);
-				engine::Module* inputModule = resolveModule(inputModuleId, inputNew, addedIds);
-				if (!outputModule || !inputModule) {
-					pushFail(result, rejects, "A module is missing.");
-					continue;
-				}
-				std::string outputLabel = jsonTextValue(jsonPick(actionJ, "output", "outputPort", "from"));
-				std::string inputLabel = jsonTextValue(jsonPick(actionJ, "input", "inputPort", "to"));
-				int outputId = findPortId(outputModule, false, outputLabel);
-				int inputId = findPortId(inputModule, true, inputLabel);
-				if (outputId < 0 || inputId < 0) {
-					pushFail(result, rejects, "A port is missing.", portMissDetail(outputModule, outputLabel, outputId, inputModule, inputLabel, inputId));
-					continue;
-				}
 				CableWidget* found = NULL;
-				for (CableWidget* widget : APP->scene->rack->getCompleteCables()) {
-					engine::Cable* cable = widget->cable;
-					if (!cable)
-						continue;
-					if (cable->outputModule == outputModule && cable->outputId == outputId && cable->inputModule == inputModule && cable->inputId == inputId) {
-						found = widget;
-						break;
-					}
+				json_t* cableIdJ = jsonPick(actionJ, "cableId", "cable", "id");
+				if (cableIdJ && !jsonPick(actionJ, "outputModuleId", "fromModule", "inputModuleId")) {
+					ModuleRef cref = parseModuleRef(cableIdJ);
+					if (cref.valid && !cref.isNew && cref.alias.empty())
+						found = APP->scene->rack->getCable(cref.id);
 				}
 				if (!found) {
-					pushFail(result, rejects, "The cable is missing.");
+					ModuleRef outRef = parseModuleRef(jsonPick(actionJ, "outputModuleId", "fromModule", "outputModule"));
+					ModuleRef inRef = parseModuleRef(jsonPick(actionJ, "inputModuleId", "toModule", "inputModule"));
+					engine::Module* outputModule = outRef.valid ? resolveModule(outRef, run) : NULL;
+					engine::Module* inputModule = inRef.valid ? resolveModule(inRef, run) : NULL;
+					if (!inputModule) {
+						std::string diag = string::f("Action %zu (removeCable): module not found (outputModule=\"%s\", inputModule=\"%s\").\n%s",
+							i, outRef.raw.c_str(), inRef.raw.c_str(), activeModulesHint(run).c_str());
+						pushRoundFail(result, "A module is missing.", "Rack skips this action.", diag);
+						failLog += "- " + diag + "\n";
+						continue;
+					}
+					json_t* inPortJ = jsonPick(actionJ, "input", "inputPort", "to");
+					if (!inPortJ)
+						inPortJ = json_object_get(actionJ, "inputPortId");
+					std::string inputLabel = jsonTextValue(inPortJ);
+					int inputId = findPortId(inputModule, true, inputLabel);
+					int outputId = -1;
+					std::string outputLabel;
+					if (outputModule) {
+						json_t* outPortJ = jsonPick(actionJ, "output", "outputPort", "from");
+						if (!outPortJ)
+							outPortJ = json_object_get(actionJ, "outputPortId");
+						outputLabel = jsonTextValue(outPortJ);
+						outputId = findPortId(outputModule, false, outputLabel);
+					}
+					if (inputId < 0 || (outputModule && outputId < 0)) {
+						std::string diag = string::f("Action %zu (removeCable): port not found.\n%s",
+							i, portMissDiagnostic(outputModule, outputLabel, outputId, inputModule, inputLabel, inputId).c_str());
+						pushRoundFail(result, "A port is missing.", "Rack skips this action.", diag);
+						failLog += "- " + diag + "\n";
+						continue;
+					}
+					for (CableWidget* widget : APP->scene->rack->getCompleteCables()) {
+						engine::Cable* cable = widget ? widget->cable : NULL;
+						if (!cable)
+							continue;
+						if (cable->inputModule == inputModule && cable->inputId == inputId) {
+							if (!outputModule || (cable->outputModule == outputModule && cable->outputId == outputId)) {
+								found = widget;
+								break;
+							}
+						}
+					}
+				}
+				if (!found || !found->cable || !found->cable->outputModule || !found->cable->inputModule) {
+					std::string diag = string::f("Action %zu (removeCable): matching cable not found on the rack.", i);
+					pushRoundFail(result, "The cable is missing.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
-				std::string sentence = "Rack removes the cable from " + moduleLabel(outputModule) + " " + portName(outputModule, false, outputId) + " to " + moduleLabel(inputModule) + " " + portName(inputModule, true, inputId) + ".";
+				engine::Module* om = found->cable->outputModule;
+				engine::Module* im = found->cable->inputModule;
+				int oid = found->cable->outputId;
+				int iid = found->cable->inputId;
+				std::string sentence = "Rack removes the cable from " + moduleLabel(om) + " " + portName(om, false, oid) + " to " + moduleLabel(im) + " " + portName(im, true, iid) + ".";
 				history::CableRemove* remove = new history::CableRemove;
 				remove->setCable(found);
-				complex->push(remove);
+				run.complex->push(remove);
 				APP->scene->rack->removeCable(found);
 				delete found;
-				pushOk(result, changes, sentence);
-				applied++;
+				pushRoundOk(result, run, sentence);
+				okLog += string::f("- Action %zu (removeCable): disconnected %lld:%d -> %lld:%d.\n",
+					i, (long long) om->id, oid, (long long) im->id, iid);
+				result.appliedCount++;
+				run.totalApplied++;
 			}
 			else if (op == "addmodule" || op == "module") {
 				json_t* slugJ = jsonPick(actionJ, "slug", "model", "module");
 				json_t* pluginJ = jsonPick(actionJ, "plugin", "pluginSlug", "brand");
-				if (!json_is_string(slugJ)) {
-					pushFail(result, rejects, "The module is not installed.");
+				json_t* refJ = jsonPick(actionJ, "ref", "alias", "id");
+				std::string refAlias = json_is_string(refJ) ? string::trim(json_string_value(refJ)) : "";
+				std::string wantSlug = json_is_string(slugJ) ? string::trim(json_string_value(slugJ)) : "";
+				std::string pluginSlug = json_is_string(pluginJ) ? string::trim(json_string_value(pluginJ)) : "";
+				if (wantSlug.empty()) {
+					std::string diag = string::f("Action %zu (addModule): missing \"slug\" field.", i);
+					pushRoundFail(result, "The module is not installed.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
-				std::string pluginSlug = json_is_string(pluginJ) ? json_string_value(pluginJ) : "";
-				plugin::Model* model = findInstalledModel(pluginSlug, json_string_value(slugJ));
+				plugin::Model* model = findInstalledModel(pluginSlug, wantSlug);
 				if (!model) {
-					pushFail(result, rejects, "The module is not installed.");
+					std::string hint = matchingInstalledModelsHint(pluginSlug, wantSlug);
+					std::string diag = string::f("Action %zu (addModule): model plugin=\"%s\" slug=\"%s\" is not installed.\n%s",
+						i, pluginSlug.c_str(), wantSlug.c_str(), hint.c_str());
+					pushRoundFail(result, "The module is not installed.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
 				engine::Module* module = model->createModule();
 				if (!module) {
-					pushFail(result, rejects, "The module is not installed.");
+					std::string diag = string::f("Action %zu (addModule): failed to instantiate %s/%s.", i, pluginSlug.c_str(), wantSlug.c_str());
+					pushRoundFail(result, "The module is not installed.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
 				APP->engine->addModule(module);
@@ -1814,7 +2294,7 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 					widget = model->createModuleWidget(module);
 					if (!widget)
 						throw Exception("The module has no panel.");
-					widget->setPosition(placeNearContext(widget, contextIds));
+					widget->setPosition(placeNearContext(widget, run.contextIds));
 					APP->scene->rack->addModule(widget);
 				}
 				catch (Exception&) {
@@ -1824,70 +2304,148 @@ static EditResult applyPermutation(const std::string& modelText, const std::vect
 						APP->engine->removeModule(module);
 						delete module;
 					}
-					pushFail(result, rejects, "The module is not installed.");
+					std::string diag = string::f("Action %zu (addModule): failed to create widget for %s/%s.", i, pluginSlug.c_str(), wantSlug.c_str());
+					pushRoundFail(result, "The module is not installed.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
 					continue;
 				}
 				history::ModuleAdd* add = new history::ModuleAdd;
 				add->setModule(widget);
-				complex->push(add);
-				addedIds.push_back(module->id);
-				pushOk(result, changes, "The module " + moduleLabel(module) + " is on the rack.", realPortLines(module));
-				applied++;
+				run.complex->push(add);
+				run.addedIds.push_back(module->id);
+				if (!refAlias.empty())
+					run.aliases[string::lowercase(refAlias)] = module->id;
+				std::string inspect = moduleInspectionForModel(module, refAlias);
+				std::string brief = moduleBriefSummary(module);
+				std::string title = string::f("The module %s (id %lld) is on the rack.", moduleLabel(module).c_str(), (long long) module->id);
+				pushRoundOk(result, run, title, brief, inspect);
+				okLog += string::f("- Action %zu (addModule): added %s as moduleId %lld%s.\n",
+					i, moduleTitle(module).c_str(), (long long) module->id,
+					refAlias.empty() ? "" : string::f(" (ref=\"%s\")", refAlias.c_str()).c_str());
+				addedDetails += inspect + "\n";
+				result.appliedCount++;
+				run.totalApplied++;
+			}
+			else if (op == "removemodule" || op == "deletemodule") {
+				ModuleRef mref = parseModuleRef(jsonPick(actionJ, "moduleId", "module", "id"));
+				engine::Module* module = resolveModule(mref, run);
+				if (!module) {
+					std::string diag = string::f("Action %zu (removeModule): module \"%s\" not found.\n%s", i, mref.raw.c_str(), activeModulesHint(run).c_str());
+					pushRoundFail(result, "A module is missing.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
+					continue;
+				}
+				if (module->id == run.selfModuleId) {
+					std::string diag = string::f("Action %zu (removeModule): Studio Engineer (moduleId %lld) must not remove itself.", i, (long long) module->id);
+					pushRoundFail(result, "Studio Engineer must not remove itself.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
+					continue;
+				}
+				ModuleWidget* mw = APP->scene->rack->getModule(module->id);
+				if (!mw) {
+					std::string diag = string::f("Action %zu (removeModule): module widget %lld not found.", i, (long long) module->id);
+					pushRoundFail(result, "A module is missing.", "Rack skips this action.", diag);
+					failLog += "- " + diag + "\n";
+					continue;
+				}
+				int64_t removedId = module->id;
+				std::string removedName = moduleLabel(module);
+				std::vector<CableWidget*> attached;
+				for (CableWidget* cw : APP->scene->rack->getCompleteCables()) {
+					engine::Cable* c = cw ? cw->cable : NULL;
+					if (!c)
+						continue;
+					if (c->outputModule == module || c->inputModule == module)
+						attached.push_back(cw);
+				}
+				for (CableWidget* cw : attached) {
+					history::CableRemove* cr = new history::CableRemove;
+					cr->setCable(cw);
+					run.complex->push(cr);
+					APP->scene->rack->removeCable(cw);
+					delete cw;
+				}
+				history::ModuleRemove* mr = new history::ModuleRemove;
+				mr->setModule(mw);
+				run.complex->push(mr);
+				APP->scene->rack->removeModule(mw);
+				delete mw;
+				run.addedIds.erase(std::remove(run.addedIds.begin(), run.addedIds.end(), removedId), run.addedIds.end());
+				pushRoundOk(result, run, "Rack removes the module " + removedName + ".");
+				okLog += string::f("- Action %zu (removeModule): removed moduleId %lld (%s) and %zu attached cables.\n",
+					i, (long long) removedId, removedName.c_str(), attached.size());
+				result.appliedCount++;
+				run.totalApplied++;
 			}
 			else {
-				pushFail(result, rejects, "One action is not valid.");
+				std::string diag = string::f("Action %zu: unknown op \"%s\". Valid ops: addModule, removeModule, addCable, removeCable, setParam.", i, op.c_str());
+				pushRoundFail(result, "One action is not valid.", "Rack skips this action.", diag);
+				failLog += "- " + diag + "\n";
 			}
 		}
-		catch (Exception&) {
-			pushFail(result, rejects, "One action is not valid.");
+		catch (Exception& ex) {
+			std::string diag = string::f("Action %zu: exception %s.", i, ex.what());
+			pushRoundFail(result, "One action is not valid.", "Rack skips this action.", diag);
+			failLog += "- " + diag + "\n";
 		}
 	}
 
-	if (complex->isEmpty())
-		delete complex;
-	else
-		APP->history->push(complex);
-
-	result.changed = applied > 0;
-	result.explanation = explanation;
-	std::string body;
-	if (!explanation.empty())
-		body += explanation + "\n";
-	for (const std::string& change : changes)
-		body += change + "\n";
 	if (truncated) {
-		body += "Rack applies the first 8 actions.\n";
-		ChainStep step;
-		step.state = STEP_OK;
-		step.title = "Rack applies the first 8 actions.";
-		result.steps.push_back(step);
+		pushRoundNote(result, string::f("Rack applies the first %zu actions in this round.", limit));
+		okLog += string::f("- Note: truncated to %zu actions in this round (remaining budget %d).\n", limit, MAX_TOTAL_ACTIONS - run.totalApplied);
 	}
-	if (!result.changed) {
-		int reasons = (int) rejects.size() + (int) notes.size();
-		result.sameReason = "No action changed the patch.";
-		if (reasons == 1)
-			result.sameReason += " " + (notes.empty() ? rejects[0] : notes[0]);
-		else if (reasons == 0)
-			result.sameReason += " The response has no actions.";
-		body += result.sameReason + "\n";
-		if (result.steps.empty()) {
-			ChainStep step;
-			step.state = STEP_OK;
-			step.title = "No action changed the patch.";
-			step.detail = "The response has no actions.";
-			step.open = true;
-			result.steps.push_back(step);
+
+	// Check whether any newly added modules still have zero cables connected.
+	std::string unwiredInfo;
+	for (int64_t id : run.addedIds) {
+		engine::Module* m = APP->engine ? APP->engine->getModule(id) : NULL;
+		if (!m)
+			continue;
+		if (m->inputInfos.empty() && m->outputInfos.empty())
+			continue;
+		if (!moduleHasAnyCable(id)) {
+			result.hasUnwiredAddedModules = true;
+			unwiredInfo += string::f("- moduleId %lld (%s) has zero cables connected.\n", (long long) id, moduleTitle(m).c_str());
+			unwiredInfo += realPortLines(m);
 		}
 	}
-	else {
-		body += "Undo restores the previous patch.\n";
-		ChainStep step;
-		step.state = STEP_OK;
-		step.title = "Undo restores the previous patch.";
-		result.steps.push_back(step);
+
+	if (!okLog.empty())
+		feedback += "Succeeded:\n" + okLog;
+	if (!addedDetails.empty())
+		feedback += "\nExact ports and parameters for newly added modules:\n" + addedDetails;
+	if (!failLog.empty())
+		feedback += "\nFailed actions (inspect the real IDs and names below and fix them):\n" + failLog;
+	if (result.hasUnwiredAddedModules)
+		feedback += "\nUnwired newly added modules (you must connect these into the signal chain):\n" + unwiredInfo;
+
+	run.totalFailures += result.failedCount;
+
+	bool canContinue = (roundNumber < MAX_PERMUTE_ROUNDS) && (run.totalApplied < MAX_TOTAL_ACTIONS);
+	if (canContinue) {
+		if (result.failedCount > 0) {
+			result.shouldContinue = true;
+			result.continueReason = "error";
+			feedback += "\nNext step: fix every failed action using the exact moduleIds, port ids/names, and parameter ids/labels shown above, finish any remaining wiring or tuning, and set \"done\": true when finished.\n";
+		}
+		else if (result.hasUnwiredAddedModules) {
+			result.shouldContinue = true;
+			result.continueReason = "unwired";
+			feedback += "\nNext step: connect the unwired newly added modules into the existing signal chain using their exact port ids/names above, tune their parameters meaningfully, and set \"done\": true when finished.\n";
+		}
+		else if (!result.modelDone) {
+			result.shouldContinue = true;
+			result.continueReason = "continue";
+			feedback += "\nNext step: continue your plan with the next actions and set \"done\": true when finished.\n";
+		}
+		else if (run.totalApplied == 0) {
+			result.shouldContinue = true;
+			result.continueReason = "empty";
+			feedback += "\nZero changes took effect. Produce concrete addModule, addCable, removeCable, or setParam actions using exact IDs from the snapshot, and set \"done\": true when finished.\n";
+		}
 	}
-	body += "\n" + signalMermaid(contextIds, addedIds);
-	result.text = body;
+
+	result.feedbackForModel = feedback;
 	return result;
 }
 
@@ -2188,9 +2746,23 @@ struct Conversation : ui::ScrollWidget {
 
 
 struct PromptField : ui::TextField {
+	static constexpr float PAD_X = 8.f;
+
+	struct UndoSnapshot {
+		std::string text;
+		int cursor = 0;
+		int selection = 0;
+	};
+
 	std::function<void()> onSubmit;
 	std::function<void(const std::string&)> onEdit;
 	double caretEpoch = 0.0;
+	double lastDoubleClickTime = -10.0;
+	float scrollX = 0.f;
+	bool draggingSelect = false;
+	bool suppressEditCallback = false;
+	std::vector<UndoSnapshot> undoStack;
+	std::vector<UndoSnapshot> redoStack;
 
 	void showCaret() {
 		caretEpoch = system::getTime();
@@ -2205,19 +2777,180 @@ struct PromptField : ui::TextField {
 		return std::fmod(elapsed, 1.0) < 0.5;
 	}
 
+	void clampIndices() {
+		int len = (int) text.size();
+		cursor = math::clamp(cursor, 0, len);
+		selection = math::clamp(selection, 0, len);
+	}
+
+	static bool isWordByte(unsigned char c) {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
+	}
+
+	int prevWordPos(int pos) const {
+		int i = math::clamp(pos, 0, (int) text.size());
+		while (i > 0) {
+			int prev = string::UTF8PrevCodepoint(text, i);
+			if (isWordByte((unsigned char) text[prev]))
+				break;
+			i = prev;
+		}
+		while (i > 0) {
+			int prev = string::UTF8PrevCodepoint(text, i);
+			if (!isWordByte((unsigned char) text[prev]))
+				break;
+			i = prev;
+		}
+		return i;
+	}
+
+	int nextWordPos(int pos) const {
+		int len = (int) text.size();
+		int i = math::clamp(pos, 0, len);
+		while (i < len && !isWordByte((unsigned char) text[i]))
+			i = string::UTF8NextCodepoint(text, i);
+		while (i < len && isWordByte((unsigned char) text[i]))
+			i = string::UTF8NextCodepoint(text, i);
+		return i;
+	}
+
+	void selectWordAt(int pos) {
+		int len = (int) text.size();
+		if (len == 0) {
+			cursor = selection = 0;
+			return;
+		}
+		int p = math::clamp(pos, 0, len);
+		if (p == len && p > 0)
+			p = string::UTF8PrevCodepoint(text, p);
+		bool word = isWordByte((unsigned char) text[p]);
+		int start = p;
+		while (start > 0) {
+			int prev = string::UTF8PrevCodepoint(text, start);
+			if (isWordByte((unsigned char) text[prev]) != word)
+				break;
+			start = prev;
+		}
+		int end = string::UTF8NextCodepoint(text, p);
+		while (end < len && isWordByte((unsigned char) text[end]) == word)
+			end = string::UTF8NextCodepoint(text, end);
+		selection = start;
+		cursor = end;
+	}
+
+	void pushUndo() {
+		clampIndices();
+		if (!undoStack.empty() && undoStack.back().text == text)
+			return;
+		UndoSnapshot snap;
+		snap.text = text;
+		snap.cursor = cursor;
+		snap.selection = selection;
+		undoStack.push_back(snap);
+		if (undoStack.size() > 100)
+			undoStack.erase(undoStack.begin());
+		redoStack.clear();
+	}
+
+	void performUndo() {
+		if (undoStack.empty())
+			return;
+		UndoSnapshot cur;
+		cur.text = text;
+		cur.cursor = cursor;
+		cur.selection = selection;
+		redoStack.push_back(cur);
+		UndoSnapshot prev = undoStack.back();
+		undoStack.pop_back();
+		text = prev.text;
+		cursor = prev.cursor;
+		selection = prev.selection;
+		clampIndices();
+		ChangeEvent eChange;
+		onChange(eChange);
+	}
+
+	void performRedo() {
+		if (redoStack.empty())
+			return;
+		UndoSnapshot cur;
+		cur.text = text;
+		cur.cursor = cursor;
+		cur.selection = selection;
+		undoStack.push_back(cur);
+		UndoSnapshot next = redoStack.back();
+		redoStack.pop_back();
+		text = next.text;
+		cursor = next.cursor;
+		selection = next.selection;
+		clampIndices();
+		ChangeEvent eChange;
+		onChange(eChange);
+	}
+
+	void setExternalText(const std::string& value, bool clearHistory) {
+		suppressEditCallback = true;
+		text = value;
+		cursor = selection = (int) text.size();
+		scrollX = 0.f;
+		if (clearHistory) {
+			undoStack.clear();
+			redoStack.clear();
+		}
+		suppressEditCallback = false;
+	}
+
+	void pasteSingleLine() {
+		const char* raw = glfwGetClipboardString(APP->window->win);
+		if (!raw)
+			return;
+		std::string clean;
+		for (const char* p = raw; *p; p++) {
+			if (*p == '\r')
+				continue;
+			if (*p == '\n' || *p == '\t')
+				clean.push_back(' ');
+			else
+				clean.push_back(*p);
+		}
+		if (clean.empty() && cursor == selection)
+			return;
+		pushUndo();
+		insertText(clean);
+	}
+
+	float textAdvanceAt(NVGcontext* vg, int index) const {
+		if (index <= 0 || text.empty())
+			return 0.f;
+		index = std::min(index, (int) text.size());
+		return nvgTextBounds(vg, 0.f, 0.f, text.c_str(), text.c_str() + index, NULL);
+	}
+
+	void ensureCaretVisible(NVGcontext* vg) {
+		clampIndices();
+		float viewW = std::max(8.f, box.size.x - PAD_X * 2.f);
+		float totalW = textAdvanceAt(vg, (int) text.size());
+		if (totalW <= viewW) {
+			scrollX = 0.f;
+			return;
+		}
+		float caretX = textAdvanceAt(vg, cursor);
+		if (caretX - scrollX < 0.f)
+			scrollX = std::max(0.f, caretX - 12.f);
+		else if (caretX - scrollX > viewW - 2.f)
+			scrollX = caretX - (viewW - 2.f);
+		float maxScroll = std::max(0.f, totalW - viewW + 4.f);
+		scrollX = math::clamp(scrollX, 0.f, maxScroll);
+	}
+
 	void onSelect(const SelectEvent& e) override {
 		showCaret();
 		TextField::onSelect(e);
 	}
 
-	void onSelectKey(const SelectKeyEvent& e) override {
-		TextField::onSelectKey(e);
-		showCaret();
-	}
-
-	void onSelectText(const SelectTextEvent& e) override {
-		TextField::onSelectText(e);
-		showCaret();
+	void onDeselect(const DeselectEvent& e) override {
+		draggingSelect = false;
+		TextField::onDeselect(e);
 	}
 
 	void onAction(const ActionEvent& e) override {
@@ -2226,69 +2959,356 @@ struct PromptField : ui::TextField {
 	}
 
 	void onChange(const ChangeEvent& e) override {
+		clampIndices();
 		showCaret();
-		if (onEdit)
+		if (!suppressEditCallback && onEdit)
 			onEdit(text);
 	}
 
 	void onButton(const ButtonEvent& e) override {
-		TextField::onButton(e);
-		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT && APP->event) {
-			APP->event->setSelectedWidget(this);
+		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
+			clampIndices();
+			double now = system::getTime();
+			if (now - lastDoubleClickTime <= 0.35) {
+				selectAll();
+				lastDoubleClickTime = -10.0;
+			}
+			else {
+				int pos = getTextPosition(e.pos);
+				if (e.mods & GLFW_MOD_SHIFT)
+					cursor = pos;
+				else
+					cursor = selection = pos;
+			}
+			draggingSelect = true;
+			showCaret();
+			e.consume(this);
+			return;
+		}
+		if (e.action == GLFW_RELEASE && e.button == GLFW_MOUSE_BUTTON_LEFT) {
+			draggingSelect = false;
+			e.consume(this);
+			return;
+		}
+		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_RIGHT) {
+			createContextMenu();
+			e.consume(this);
+			return;
+		}
+		e.consume(this);
+	}
+
+	void onDoubleClick(const DoubleClickEvent& e) override {
+		clampIndices();
+		selectWordAt(cursor);
+		lastDoubleClickTime = system::getTime();
+		showCaret();
+	}
+
+	void onDragStart(const DragStartEvent& e) override {
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT) {
+			draggingSelect = true;
 			showCaret();
 		}
 	}
 
-	float textWidthAt(NVGcontext* vg, int index) {
-		if (index <= 0 || text.empty())
-			return 0.f;
-		index = std::min(index, (int) text.size());
-		float bounds[4];
-		nvgTextBounds(vg, 0.f, 0.f, text.c_str(), text.c_str() + index, bounds);
-		return bounds[2] - bounds[0];
+	void onDragMove(const DragMoveEvent& e) override {
+		if (!draggingSelect || e.button != GLFW_MOUSE_BUTTON_LEFT || !APP->scene)
+			return;
+		float zoom = getRelativeZoom(NULL);
+		if (!(zoom > 0.f) || !std::isfinite(zoom))
+			zoom = 1.f;
+		math::Vec localPos = APP->scene->getMousePos().minus(getRelativeOffset(math::Vec(0.f, 0.f), NULL)).div(zoom);
+		cursor = getTextPosition(localPos);
+		if (APP->window && APP->window->vg) {
+			NVGcontext* vg = APP->window->vg;
+			nvgSave(vg);
+			if (prepareNotes(vg)) {
+				nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
+				ensureCaretVisible(vg);
+			}
+			nvgRestore(vg);
+		}
+		showCaret();
+	}
+
+	void onDragEnd(const DragEndEvent& e) override {
+		draggingSelect = false;
+	}
+
+	void onDragHover(const DragHoverEvent& e) override {
+		OpaqueWidget::onDragHover(e);
+	}
+
+	void onSelectText(const SelectTextEvent& e) override {
+		if (e.codepoint < 32 || e.codepoint == 127) {
+			e.consume(this);
+			return;
+		}
+		pushUndo();
+		std::u32string s32(1, char32_t(e.codepoint));
+		std::string s8 = string::UTF32toUTF8(s32);
+		insertText(s8);
+		showCaret();
+		e.consume(this);
+	}
+
+	void onSelectKey(const SelectKeyEvent& e) override {
+#if defined ARCH_MAC
+		const int WORD_MOD = RACK_MOD_ALT;
+#else
+		const int WORD_MOD = RACK_MOD_CTRL;
+#endif
+		// Allow Cmd+Q / Ctrl+Q to quit Rack cleanly.
+		if (e.isKeyCommand(GLFW_KEY_Q, RACK_MOD_CTRL))
+			return;
+
+		clampIndices();
+
+		if (e.action == GLFW_PRESS || e.action == GLFW_REPEAT) {
+			bool handled = false;
+			int mods = e.mods & RACK_MOD_MASK;
+
+			// Backspace variants
+			if (e.key == GLFW_KEY_BACKSPACE) {
+				pushUndo();
+				if (cursor != selection) {
+					insertText("");
+				}
+#if defined ARCH_MAC
+				else if (mods == RACK_MOD_CTRL) {
+					cursor = 0;
+					insertText("");
+				}
+#endif
+				else if (mods == WORD_MOD) {
+					cursor = prevWordPos(cursor);
+					insertText("");
+				}
+				else {
+					cursor = string::UTF8PrevCodepoint(text, cursor);
+					insertText("");
+				}
+				handled = true;
+			}
+			// Delete variants
+			else if (e.key == GLFW_KEY_DELETE) {
+				pushUndo();
+				if (cursor != selection) {
+					insertText("");
+				}
+#if defined ARCH_MAC
+				else if (mods == RACK_MOD_CTRL) {
+					cursor = (int) text.size();
+					insertText("");
+				}
+#endif
+				else if (mods == WORD_MOD) {
+					cursor = nextWordPos(cursor);
+					insertText("");
+				}
+				else {
+					cursor = string::UTF8NextCodepoint(text, cursor);
+					insertText("");
+				}
+				handled = true;
+			}
+			// Left arrow
+			else if (e.key == GLFW_KEY_LEFT) {
+				bool shift = (mods & GLFW_MOD_SHIFT) != 0;
+				int base = mods & ~GLFW_MOD_SHIFT;
+#if defined ARCH_MAC
+				if (base == RACK_MOD_CTRL) {
+					cursor = 0;
+					if (!shift)
+						selection = cursor;
+				}
+				else
+#endif
+				if (base == WORD_MOD) {
+					cursor = prevWordPos(cursor);
+					if (!shift)
+						selection = cursor;
+				}
+				else if (base == 0) {
+					if (!shift && selection != cursor)
+						cursor = selection = std::min(selection, cursor);
+					else {
+						cursor = string::UTF8PrevCodepoint(text, cursor);
+						if (!shift)
+							selection = cursor;
+					}
+				}
+				handled = true;
+			}
+			// Right arrow
+			else if (e.key == GLFW_KEY_RIGHT) {
+				bool shift = (mods & GLFW_MOD_SHIFT) != 0;
+				int base = mods & ~GLFW_MOD_SHIFT;
+#if defined ARCH_MAC
+				if (base == RACK_MOD_CTRL) {
+					cursor = (int) text.size();
+					if (!shift)
+						selection = cursor;
+				}
+				else
+#endif
+				if (base == WORD_MOD) {
+					cursor = nextWordPos(cursor);
+					if (!shift)
+						selection = cursor;
+				}
+				else if (base == 0) {
+					if (!shift && selection != cursor)
+						cursor = selection = std::max(selection, cursor);
+					else {
+						cursor = string::UTF8NextCodepoint(text, cursor);
+						if (!shift)
+							selection = cursor;
+					}
+				}
+				handled = true;
+			}
+			// Home / Up -> start of line
+			else if (e.key == GLFW_KEY_HOME || e.key == GLFW_KEY_UP) {
+				bool shift = (mods & GLFW_MOD_SHIFT) != 0;
+				cursor = 0;
+				if (!shift)
+					selection = cursor;
+				handled = true;
+			}
+			// End / Down -> end of line
+			else if (e.key == GLFW_KEY_END || e.key == GLFW_KEY_DOWN) {
+				bool shift = (mods & GLFW_MOD_SHIFT) != 0;
+				cursor = (int) text.size();
+				if (!shift)
+					selection = cursor;
+				handled = true;
+			}
+			// Cmd/Ctrl+A: Select all
+			else if (e.isKeyCommand(GLFW_KEY_A, RACK_MOD_CTRL)) {
+				selectAll();
+				handled = true;
+			}
+			// Cmd/Ctrl+C: Copy
+			else if (e.isKeyCommand(GLFW_KEY_C, RACK_MOD_CTRL)) {
+				copyClipboard();
+				handled = true;
+			}
+			// Cmd/Ctrl+X: Cut
+			else if (e.isKeyCommand(GLFW_KEY_X, RACK_MOD_CTRL)) {
+				if (cursor != selection) {
+					pushUndo();
+					cutClipboard();
+				}
+				handled = true;
+			}
+			// Cmd/Ctrl+V: Paste (single-line normalized)
+			else if (e.isKeyCommand(GLFW_KEY_V, RACK_MOD_CTRL)) {
+				pasteSingleLine();
+				handled = true;
+			}
+			// Cmd/Ctrl+Z: Undo text
+			else if (e.isKeyCommand(GLFW_KEY_Z, RACK_MOD_CTRL)) {
+				performUndo();
+				handled = true;
+			}
+			// Cmd/Ctrl+Shift+Z or Ctrl+Y: Redo text
+			else if (e.isKeyCommand(GLFW_KEY_Z, RACK_MOD_CTRL | GLFW_MOD_SHIFT)
+#if !defined ARCH_MAC
+				|| e.isKeyCommand(GLFW_KEY_Y, RACK_MOD_CTRL)
+#endif
+			) {
+				performRedo();
+				handled = true;
+			}
+			// Enter / Keypad Enter
+			else if (e.key == GLFW_KEY_ENTER || e.key == GLFW_KEY_KP_ENTER) {
+				if (mods == 0) {
+					ActionEvent eAction;
+					onAction(eAction);
+				}
+				// Shift+Enter is intentionally ignored in single-line prompt and consumed.
+				handled = true;
+			}
+			// Escape: unfocus cleanly without leaking to Rack fullscreen toggle
+			else if (e.key == GLFW_KEY_ESCAPE) {
+				if (APP->event)
+					APP->event->setSelectedWidget(NULL);
+				e.consume(this);
+				return;
+			}
+
+			clampIndices();
+			if (handled)
+				showCaret();
+		}
+
+		// Consume ALL keys (press, repeat, release, held) while focused so Rack global hotkeys
+		// and MIDI keyboard notes never leak through while typing.
+		e.consume(this);
 	}
 
 	void draw(const DrawArgs& args) override {
 		if (!prepareNotes(args.vg))
 			return;
+		clampIndices();
 		nvgSave(args.vg);
 		nvgScissor(args.vg, 0.f, 0.f, box.size.x, box.size.y);
 		nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
 		bool focused = APP->event && this == APP->event->selectedWidget;
-		bool showPlaceholder = text.empty() && !focused;
-		std::string shown = showPlaceholder ? placeholder : text;
-		float bounds[4];
-		nvgTextBounds(args.vg, 0.f, 0.f, shown.c_str(), NULL, bounds);
-		float textW = bounds[2] - bounds[0];
-		float avail = std::max(1.f, box.size.x);
-		float x = 0.f;
-		if (!text.empty() && textW > avail)
-			x = avail - textW;
-		NVGcolor color = showPlaceholder ? TEXT_MUTED : TEXT_TITLE;
-		nvgFillColor(args.vg, color);
-		if (!shown.empty())
-			nvgText(args.vg, x, box.size.y * 0.5f, shown.c_str(), NULL);
+		ensureCaretVisible(args.vg);
+
+		float originX = PAD_X - scrollX;
+		float midY = box.size.y * 0.5f;
+
+		// Subtle focus top accent when active.
+		if (focused) {
+			NVGcolor focusLine = TEXT_TITLE;
+			focusLine.a = 0.32f;
+			nvgBeginPath(args.vg);
+			nvgMoveTo(args.vg, 0.f, 0.5f);
+			nvgLineTo(args.vg, box.size.x, 0.5f);
+			nvgStrokeColor(args.vg, focusLine);
+			nvgStrokeWidth(args.vg, 1.f);
+			nvgStroke(args.vg);
+		}
+
+		// Draw selection highlight behind text.
 		if (focused && !text.empty()) {
 			int begin = std::min(cursor, selection);
 			int end = std::max(cursor, selection);
 			if (begin != end) {
-				float x0 = x + textWidthAt(args.vg, begin);
-				float x1 = x + textWidthAt(args.vg, end);
+				float x0 = originX + textAdvanceAt(args.vg, begin);
+				float x1 = originX + textAdvanceAt(args.vg, end);
 				nvgBeginPath(args.vg);
-				nvgRect(args.vg, x0, 3.f, std::max(1.f, x1 - x0), box.size.y - 6.f);
+				nvgRect(args.vg, x0, 4.f, std::max(1.f, x1 - x0), box.size.y - 8.f);
 				NVGcolor fill = TEXT_TITLE;
-				fill.a = 0.22f;
+				fill.a = 0.24f;
 				nvgFillColor(args.vg, fill);
 				nvgFill(args.vg);
-				nvgFillColor(args.vg, TEXT_TITLE);
-				nvgText(args.vg, x, box.size.y * 0.5f, text.c_str(), NULL);
 			}
 		}
+
+		// Draw text or placeholder (single pass).
+		if (text.empty()) {
+			if (!placeholder.empty()) {
+				nvgFillColor(args.vg, TEXT_MUTED);
+				nvgText(args.vg, PAD_X, midY, placeholder.c_str(), NULL);
+			}
+		}
+		else {
+			nvgFillColor(args.vg, TEXT_TITLE);
+			nvgText(args.vg, originX, midY, text.c_str(), NULL);
+		}
+
+		// Draw caret.
 		if (focused && caretVisible()) {
-			float caret = x + textWidthAt(args.vg, text.empty() ? 0 : cursor);
+			float caretX = text.empty() ? PAD_X : (originX + textAdvanceAt(args.vg, cursor));
+			caretX = math::clamp(caretX, 1.f, std::max(1.f, box.size.x - 1.f));
 			nvgBeginPath(args.vg);
-			nvgMoveTo(args.vg, caret, 4.f);
-			nvgLineTo(args.vg, caret, box.size.y - 4.f);
+			nvgMoveTo(args.vg, caretX, 5.f);
+			nvgLineTo(args.vg, caretX, box.size.y - 5.f);
 			nvgStrokeColor(args.vg, TEXT_TITLE);
 			nvgStrokeWidth(args.vg, 1.25f);
 			nvgStroke(args.vg);
@@ -2306,30 +3326,31 @@ struct PromptField : ui::TextField {
 			return 0;
 		}
 		nvgTextAlign(vg, NVG_ALIGN_LEFT | NVG_ALIGN_MIDDLE);
-		float bounds[4];
-		nvgTextBounds(vg, 0.f, 0.f, text.c_str(), NULL, bounds);
-		float textW = bounds[2] - bounds[0];
-		float avail = std::max(1.f, box.size.x);
-		float origin = (!text.empty() && textW > avail) ? avail - textW : 0.f;
-		float target = mousePos.x - origin;
-		int best = 0;
-		float bestDist = 1e9f;
-		size_t i = 0;
-		while (true) {
-			float width = textWidthAt(vg, (int) i);
-			float dist = std::fabs(width - target);
-			if (dist < bestDist) {
-				bestDist = dist;
-				best = (int) i;
-			}
-			if (i >= text.size())
+		float totalW = textAdvanceAt(vg, (int) text.size());
+		float target = mousePos.x - PAD_X + scrollX;
+		if (target <= 0.f) {
+			nvgRestore(vg);
+			return 0;
+		}
+		if (target >= totalW) {
+			nvgRestore(vg);
+			return (int) text.size();
+		}
+
+		std::vector<NVGglyphPosition> glyphs(text.size() + 1);
+		int nglyphs = nvgTextGlyphPositions(vg, 0.f, 0.f, text.c_str(), text.c_str() + text.size(), glyphs.data(), (int) glyphs.size());
+		int best = (int) text.size();
+		for (int i = 0; i < nglyphs; i++) {
+			float startX = glyphs[i].x;
+			float endX = (i + 1 < nglyphs) ? glyphs[i + 1].x : totalW;
+			float midX = 0.5f * (startX + endX);
+			if (target < midX) {
+				best = (int) (glyphs[i].str - text.c_str());
 				break;
-			i++;
-			while (i < text.size() && ((unsigned char) text[i] & 0xC0) == 0x80)
-				i++;
+			}
 		}
 		nvgRestore(vg);
-		return best;
+		return math::clamp(best, 0, (int) text.size());
 	}
 };
 
@@ -2385,6 +3406,42 @@ static void drawCornerIcon(NVGcontext* vg, math::Rect box, NVGcolor color, bool 
 }
 
 
+// Lucide copy (two stacked sheets) and Lucide check (confirmation state).
+static void drawCopyIcon(NVGcontext* vg, math::Rect box, NVGcolor color, bool checked) {
+	float pad = 4.f;
+	float side = std::min(box.size.x, box.size.y) - pad * 2.f;
+	if (side < 8.f)
+		side = std::min(box.size.x, box.size.y);
+	float scale = side / 24.f;
+	float ox = box.pos.x + (box.size.x - side) * 0.5f;
+	float oy = box.pos.y + (box.size.y - side) * 0.5f;
+	nvgSave(vg);
+	nvgTranslate(vg, ox, oy);
+	nvgScale(vg, scale, scale);
+	nvgBeginPath(vg);
+	if (checked) {
+		nvgMoveTo(vg, 20.f, 6.f);
+		nvgLineTo(vg, 9.f, 17.f);
+		nvgLineTo(vg, 4.f, 12.f);
+	}
+	else {
+		nvgRoundedRect(vg, 8.f, 8.f, 14.f, 14.f, 2.f);
+		nvgMoveTo(vg, 4.f, 16.f);
+		nvgArcTo(vg, 2.f, 16.f, 2.f, 14.f, 2.f);
+		nvgLineTo(vg, 2.f, 4.f);
+		nvgArcTo(vg, 2.f, 2.f, 4.f, 2.f, 2.f);
+		nvgLineTo(vg, 14.f, 2.f);
+		nvgArcTo(vg, 16.f, 2.f, 16.f, 4.f, 2.f);
+	}
+	nvgStrokeColor(vg, color);
+	nvgStrokeWidth(vg, 2.f);
+	nvgLineCap(vg, NVG_ROUND);
+	nvgLineJoin(vg, NVG_ROUND);
+	nvgStroke(vg);
+	nvgRestore(vg);
+}
+
+
 struct SendButton : widget::OpaqueWidget {
 	std::function<void()> action;
 	bool enabled = true;
@@ -2402,11 +3459,13 @@ struct SendButton : widget::OpaqueWidget {
 	}
 
 	void onButton(const ButtonEvent& e) override {
-		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
+		if (e.button == GLFW_MOUSE_BUTTON_LEFT) {
 			e.consume(this);
-			if (enabled && action)
+			if (e.action == GLFW_PRESS && enabled && action)
 				action();
+			return;
 		}
+		OpaqueWidget::onButton(e);
 	}
 };
 
@@ -2420,9 +3479,11 @@ struct EngineerFace : widget::Widget {
 	bool* permuteMode = NULL;
 	bool* busy = NULL;
 	bool* apiOk = NULL;
+	double* copiedUntil = NULL;
 	std::string* contextLine = NULL;
 	std::function<void()> onSend;
 	std::function<void(bool)> onMode;
+	std::function<void()> onCopy;
 	std::function<void()> onExpand;
 	std::function<void(int, int)> onToggle;
 	Conversation* conversation = NULL;
@@ -2431,6 +3492,7 @@ struct EngineerFace : widget::Widget {
 	SendButton* sendButton = NULL;
 	math::Rect analyzeBox;
 	math::Rect permuteBox;
+	math::Rect copyBox;
 	math::Rect expandBox;
 	bool showContext = false;
 
@@ -2467,6 +3529,7 @@ struct EngineerFace : widget::Widget {
 		permuteMode = NULL;
 		busy = NULL;
 		apiOk = NULL;
+		copiedUntil = NULL;
 		contextLine = NULL;
 	}
 
@@ -2486,7 +3549,8 @@ struct EngineerFace : widget::Widget {
 		float iconW = std::max(ICON_HIT, 24.f);
 		float iconH = std::max(ICON_HIT, HEADER_H);
 		expandBox = math::Rect(math::Vec(iconRight - iconW, 0.f), math::Vec(iconW, iconH));
-		float right = expandBox.pos.x - 12.f;
+		copyBox = math::Rect(math::Vec(expandBox.pos.x - 2.f - iconW, 0.f), math::Vec(iconW, iconH));
+		float right = copyBox.pos.x - 10.f;
 		float analyzeW = widthOf("Analyze");
 		analyzeBox = math::Rect(math::Vec(right - analyzeW, 0.f), math::Vec(analyzeW + 2.f, HEADER_H));
 		right = analyzeBox.pos.x - 12.f;
@@ -2507,7 +3571,7 @@ struct EngineerFace : widget::Widget {
 		if (!live)
 			return;
 		if (prompt && promptText && APP->event && prompt != APP->event->selectedWidget && prompt->text != *promptText)
-			prompt->setText(*promptText);
+			prompt->setExternalText(*promptText, false);
 		if (sendButton)
 			sendButton->enabled = !busy || !*busy;
 		if (transcript) {
@@ -2526,8 +3590,8 @@ struct EngineerFace : widget::Widget {
 			sendButton->box.size = Vec(56.f, PROMPT_H);
 		}
 		if (prompt) {
-			prompt->box.pos = Vec(8.f, h - PROMPT_H + 4.f);
-			prompt->box.size = Vec(std::max(20.f, w - 72.f), PROMPT_H - 8.f);
+			prompt->box.pos = Vec(0.f, h - PROMPT_H);
+			prompt->box.size = Vec(std::max(20.f, w - 56.f), PROMPT_H);
 		}
 		layoutHeader(APP->window ? APP->window->vg : NULL);
 		Widget::step();
@@ -2561,6 +3625,10 @@ struct EngineerFace : widget::Widget {
 		bool permute = permuteMode && *permuteMode;
 		modeText("Permute", permuteBox, permute);
 		modeText("Analyze", analyzeBox, !permute);
+		bool copied = copiedUntil && (*copiedUntil > system::getTime());
+		bool hasLines = lines && !lines->empty();
+		NVGcolor copyColor = copied ? TEXT_TITLE : (hasLines ? TEXT_DETAIL : TEXT_MUTED);
+		drawCopyIcon(vg, copyBox, copyColor, copied);
 		drawCornerIcon(vg, expandBox, TEXT_TITLE, floating);
 		float markX = box.size.x - 12.f;
 		bool ok = apiOk && *apiOk;
@@ -2617,6 +3685,11 @@ struct EngineerFace : widget::Widget {
 				onMode(true);
 			e.consume(this);
 		}
+		else if (copyBox.contains(e.pos)) {
+			if (onCopy)
+				onCopy();
+			e.consume(this);
+		}
 		else if (expandBox.contains(e.pos)) {
 			if (onExpand)
 				onExpand();
@@ -2652,6 +3725,12 @@ struct EngineerPanel : widget::OpaqueWidget {
 		nvgStrokeWidth(args.vg, 1.f);
 		nvgStroke(args.vg);
 		Widget::draw(args);
+	}
+
+	void onHoverScroll(const HoverScrollEvent& e) override {
+		Widget::onHoverScroll(e);
+		if (!e.isConsumed())
+			e.consume(this);
 	}
 };
 
@@ -2771,60 +3850,56 @@ static bool promptWantsModules(const std::string& request) {
 }
 
 
-static std::string permuteSystemPrompt(bool wantsModules, bool wantsResearch) {
+static std::string permuteSystemPrompt(bool wantsModules, bool wantsResearch, bool hasUserRequest) {
 	std::string text =
-		"You edit a VCV Rack patch. "
-		"Return one JSON object and no other text. ";
+		"You are an expert modular synthesizer and video synthesizer engineer who edits a live VCV Rack patch. "
+		"You operate in a multi-round loop of up to 5 rounds. "
+		"In every round, return strictly one JSON object and no other text. ";
 	if (wantsResearch) {
 		text +=
 			"The user request names a person, a style, or a technique. "
-			"The JSON object must have the key research. "
-			"Put research before explanation. "
+			"In round 1, the JSON object must have the key research before explanation. "
 			"research is plain text in short sentences. "
-			"Name the musical ideas you will use. "
-			"Then name the modules or the parameters those ideas become. "
-			"When the ideas fit, name drones, intervals, or sustained tones. "
-			"Do not call a search service. "
-			"Write the research from your own knowledge. ";
+			"Name the musical or visual ideas you will use. "
+			"Then name the specific modules, routings, and parameters those ideas become. "
+			"Do not call a search service. Write the research from your own knowledge. ";
 	}
 	text +=
-		"The JSON object has the keys explanation and actions. "
-		"explanation is plain text in short sentences. "
-		"Do not use contractions. Do not use -ing verb forms. "
-		"Use only these modals: can, will, must. "
-		"actions is an array of at most 8 objects. "
-		"Each object has the key op. "
-		"op setParam requires moduleId, param, and value. "
-		"param is the parameter id or the parameter label from the snapshot. "
-		"value is the display value with no unit. "
-		"The value must differ from the current display value. "
-		"op addCable requires outputModuleId, output, inputModuleId, and input. "
-		"op removeCable requires outputModuleId, output, inputModuleId, and input. "
-		"output and input are a port id or a port name copied from the snapshot. "
-		"Do not invent a port name. "
-		"op addModule requires plugin and slug from the installed module list. "
-		"Fundamental, Core, and every other installed plugin are valid. "
-		"Use moduleId \"new\" for the last module added in this array. "
-		"Use moduleId \"new1\" for the first added module and \"new2\" for the second. "
-		"You must change the patch. Do not repeat the previous change. "
-		"If the user request is present, follow that request. "
-		"Copy module ids, parameter ids, parameter labels, port ids, and port names from the snapshot. "
-		"Do not invent modules or ports. ";
+		"Every JSON object must have the keys explanation, actions, and done. "
+		"explanation is plain text in short sentences that explain this round. "
+		"In research and explanation, do not use contractions, do not use -ing verb forms, and use only these modals: can, will, must. "
+		"actions is an array of at most 16 objects per round (up to 36 total across all rounds). "
+		"done is a boolean: set done to false if you want to inspect newly added modules or continue wiring in the next round, and true when the patch is complete. "
+		"Each action object has the key op with one of these values: "
+		"1) op \"addModule\": requires \"plugin\" and \"slug\" copied from the installed module list, plus an optional short \"ref\" alias string (for example \"osc1\"). "
+		"After round execution, Rack reports the real assigned moduleId AND the exact input ports, output ports, and parameters (with ranges) of every newly added module! "
+		"Therefore, when you add modules whose exact ports are not in the initial snapshot, add the modules first with \"done\": false, inspect the real ports Rack reports in the next message, and wire and tune them accurately in the next round. Do NOT guess unknown port names! "
+		"2) op \"removeModule\": requires \"moduleId\" (do not remove Studio Engineer). "
+		"3) op \"addCable\": requires \"outputModuleId\", \"output\", \"inputModuleId\", and \"input\". "
+		"output and input must be a port id (integer) or exact port name copied from the snapshot or Rack's round report. "
+		"If the target input port already has a cable, Rack automatically replaces that cable. "
+		"4) op \"removeCable\": requires \"cableId\", OR (\"outputModuleId\", \"output\", \"inputModuleId\", \"input\"), OR (\"inputModuleId\", \"input\"). "
+		"5) op \"setParam\": requires \"moduleId\", \"param\" (parameter id or exact label), and \"value\" (display value with no unit, or switch option name). "
+		"You can reference newly added modules by their real moduleId from a previous round, by their \"ref\" alias, or by \"new\", \"new1\", \"new2\". "
+		"When Rack reports a failed action in a round report, read the exact valid IDs and port/parameter lists Rack provides and fix the mistake in the next round. "
+		"Never leave newly added modules unwired. ";
+	if (hasUserRequest) {
+		text +=
+			"Be bold, substantial, and musically or visually complete! "
+			"When the user asks to transform a patch, create an artist's style, or build a technique, do NOT make a timid single-knob tweak. "
+			"Add multiple complementary installed modules (including VideoResearchUnit video modules when the patch uses video or the style is video art, or Fundamental/Core/other audio and modulation modules for audio), wire full modulation and signal chains end-to-end into the existing patch (such as VRU Display, mixers, colorizers, VCAs, filters, or Audio outputs), and tune multiple parameters meaningfully. ";
+	}
 	if (wantsModules) {
 		text +=
-			"The user asks for new modules. "
-			"The first actions must be addModule. "
-			"Put cable actions after the addModule actions. "
-			"A cable to a new module uses moduleId new, new1, or new2. "
-			"Use a port id or a port name that belongs to that module. ";
+			"The user explicitly asks for new modules. Add the needed modules in round 1 with \"done\": false, then wire and tune all of them completely in round 2 using their exact reported ports and parameters. ";
 	}
 	if (wantsResearch) {
 		text +=
-			"Example: {\"research\":\"The work uses sustained drones and close intervals. Those ideas become two VCO frequencies a few cents apart.\",\"explanation\":\"Two VCO frequencies sit a few cents apart.\",\"actions\":[{\"op\":\"setParam\",\"moduleId\":12,\"param\":\"0\",\"value\":220}]}";
+			"Example round 1: {\"research\":\"The work uses analog video feedback and multiple unsynchronized scan oscillators. Those ideas become an oscillator bank, a rasterizer, and cross-modulation into the video mixer.\",\"explanation\":\"Rack adds two video modules first so the next round can wire their exact ports.\",\"actions\":[{\"op\":\"addModule\",\"plugin\":\"VideoResearchUnit\",\"slug\":\"VRU23\",\"ref\":\"octo\"}],\"done\":false}";
 	}
 	else {
 		text +=
-			"Example: {\"explanation\":\"The VCO frequency is 220 Hz.\",\"actions\":[{\"op\":\"setParam\",\"moduleId\":12,\"param\":\"0\",\"value\":220}]}";
+			"Example: {\"explanation\":\"Rack connects the LFO to the filter cutoff and sets the rate.\",\"actions\":[{\"op\":\"addCable\",\"outputModuleId\":6,\"output\":0,\"inputModuleId\":4,\"input\":1},{\"op\":\"setParam\",\"moduleId\":6,\"param\":2,\"value\":0.4}],\"done\":true}";
 	}
 	return text;
 }
@@ -2834,11 +3909,13 @@ static void presentResearch(ChatLine& line, const std::string& research, bool ex
 	if (research.empty() && !expect)
 		return;
 	std::string detail = research.empty() ? "The response names no technique." : clipDetail(research);
+	std::string full = research.empty() ? detail : redactKey(research);
 	for (ChainStep& step : line.steps) {
 		if (step.title != "Research.")
 			continue;
 		step.state = research.empty() ? STEP_FAIL : STEP_OK;
 		step.detail = detail;
+		step.fullDetail = full;
 		step.open = true;
 		return;
 	}
@@ -2846,6 +3923,7 @@ static void presentResearch(ChatLine& line, const std::string& research, bool ex
 	step.state = research.empty() ? STEP_FAIL : STEP_OK;
 	step.title = "Research.";
 	step.detail = detail;
+	step.fullDetail = full;
 	step.open = true;
 	int plan = (int) line.steps.size();
 	for (int i = 0; i < (int) line.steps.size(); i++) {
@@ -3001,10 +4079,36 @@ struct StudioEngineer : engine::Module {
 };
 
 
+static const char* stepStateTag(StepState state) {
+	switch (state) {
+		case STEP_OK: return "ok";
+		case STEP_FAIL: return "fail";
+		case STEP_RUN: return "running";
+		default: return "wait";
+	}
+}
+
+
+static std::string indentLines(const std::string& text, const std::string& prefix) {
+	std::string out;
+	size_t start = 0;
+	while (start <= text.size()) {
+		size_t nl = text.find('\n', start);
+		std::string line = (nl == std::string::npos) ? text.substr(start) : text.substr(start, nl - start);
+		out += prefix + line + "\n";
+		if (nl == std::string::npos)
+			break;
+		start = nl + 1;
+	}
+	return out;
+}
+
+
 struct StudioEngineerWidget : ModuleWidget {
 	EngineerFace* face = NULL;
 	WeakPtr<EngineerPanel> panel;
 	std::shared_ptr<Job> job;
+	PermuteRunState permuteRun;
 	std::vector<ChatLine> lines;
 	std::string promptText;
 	std::string contextLine = "Context: the whole patch.";
@@ -3017,6 +4121,7 @@ struct StudioEngineerWidget : ModuleWidget {
 	bool expectResearch = false;
 	bool edgeDrag = false;
 	bool fixViewportSpan = false;
+	double copiedUntil = 0.0;
 
 	explicit StudioEngineerWidget(StudioEngineer* module) {
 		setModule(module);
@@ -3056,6 +4161,12 @@ struct StudioEngineerWidget : ModuleWidget {
 	}
 
 	~StudioEngineerWidget() {
+		if (job) {
+			std::lock_guard<std::mutex> lock(job->mutex);
+			job->cancelled = true;
+			job->cv.notify_all();
+		}
+		commitPermuteHistory();
 		EngineerPanel* live = panel;
 		if (!live)
 			return;
@@ -3063,6 +4174,18 @@ struct StudioEngineerWidget : ModuleWidget {
 			live->face->detach();
 		live->requestDelete();
 		panel.set(NULL);
+	}
+
+	void commitPermuteHistory() {
+		if (!permuteRun.complex)
+			return;
+		if (permuteRun.complex->isEmpty() || !APP->history) {
+			delete permuteRun.complex;
+		}
+		else {
+			APP->history->push(permuteRun.complex);
+		}
+		permuteRun.complex = NULL;
 	}
 
 	void bindFace(EngineerFace* view) {
@@ -3074,6 +4197,7 @@ struct StudioEngineerWidget : ModuleWidget {
 		view->permuteMode = &permuteMode;
 		view->busy = &busy;
 		view->apiOk = &apiOk;
+		view->copiedUntil = &copiedUntil;
 		view->contextLine = &contextLine;
 		view->onSend = [this, view]() {
 			if (view->prompt)
@@ -3083,6 +4207,9 @@ struct StudioEngineerWidget : ModuleWidget {
 		view->onMode = [this](bool permute) {
 			permuteMode = permute;
 		};
+		view->onCopy = [this]() {
+			copyTranscript();
+		};
 		view->onExpand = [this]() {
 			togglePanel();
 		};
@@ -3091,13 +4218,67 @@ struct StudioEngineerWidget : ModuleWidget {
 		};
 	}
 
+	std::string formatTranscriptForClipboard() const {
+		if (lines.empty())
+			return "";
+		std::string out = "# Studio Engineer Transcript\n\n";
+		int turn = 0;
+		for (const ChatLine& line : lines) {
+			if (line.user) {
+				turn++;
+				out += string::f("## Turn %d — User Prompt", turn);
+				if (!line.mode.empty())
+					out += " (" + line.mode + ")";
+				out += "\n";
+				if (!line.context.empty())
+					out += line.context + "\n";
+				out += "\n" + line.text + "\n\n";
+				continue;
+			}
+			if (!line.chain) {
+				out += line.text + "\n\n";
+				continue;
+			}
+			std::string summary = line.summary.empty() ? "The request is in progress." : line.summary;
+			out += string::f("### [%s] %s\n", stepStateTag(line.summaryState), summary.c_str());
+			if (!line.mode.empty() || !line.context.empty()) {
+				if (!line.mode.empty())
+					out += "Mode: " + line.mode + "\n";
+				if (!line.context.empty())
+					out += line.context + "\n";
+			}
+			for (const ChainStep& step : line.steps) {
+				out += string::f("- [%s] %s\n", stepStateTag(step.state), step.title.c_str());
+				const std::string& body = !step.fullDetail.empty() ? step.fullDetail : step.detail;
+				if (!body.empty())
+					out += indentLines(string::trim(body), "  ");
+			}
+			if (!line.finalOutput.empty()) {
+				out += "\n#### Final Output\n";
+				out += string::trim(line.finalOutput) + "\n";
+			}
+			out += "\n";
+		}
+		return redactKey(out);
+	}
+
+	void copyTranscript() {
+		if (!APP->window || !APP->window->win || lines.empty())
+			return;
+		std::string text = formatTranscriptForClipboard();
+		if (text.empty())
+			return;
+		glfwSetClipboardString(APP->window->win, text.c_str());
+		copiedUntil = system::getTime() + 1.5;
+	}
+
 	void clearPrompts() {
 		promptText.clear();
 		if (face && face->prompt)
-			face->prompt->setText("");
+			face->prompt->setExternalText("", true);
 		EngineerPanel* live = panel;
 		if (live && live->face && live->face->prompt)
-			live->face->prompt->setText("");
+			live->face->prompt->setExternalText("", true);
 	}
 
 	void openPanel() {
@@ -3105,6 +4286,8 @@ struct StudioEngineerWidget : ModuleWidget {
 			return;
 		EngineerPanel* live = new EngineerPanel;
 		bindFace(live->face);
+		if (live->face && live->face->prompt)
+			live->face->prompt->setExternalText(promptText, true);
 		math::Vec win = APP->scene->box.size;
 		float w = std::min(760.f, std::max(480.f, win.x - 48.f));
 		float h = std::min(640.f, std::max(360.f, win.y - 80.f));
@@ -3160,16 +4343,18 @@ struct StudioEngineerWidget : ModuleWidget {
 		return (int) lines.size() - 1;
 	}
 
-	void beginChain(const std::vector<int64_t>& ids) {
+	void beginChain(const std::vector<int64_t>& ids, bool permute) {
 		ChatLine line;
 		line.chain = true;
 		line.open = true;
+		line.mode = permute ? "Permute" : "Analyze";
+		line.context = contextSentence(ids);
 		line.summary = "The request is in progress.";
 		line.summaryState = STEP_RUN;
 		ChainStep readStep;
 		readStep.state = STEP_OK;
 		readStep.title = "Rack read the context.";
-		readStep.detail = contextSentence(ids);
+		readStep.detail = line.context;
 		readStep.open = true;
 		ChainStep sendStep;
 		sendStep.state = STEP_RUN;
@@ -3189,11 +4374,15 @@ struct StudioEngineerWidget : ModuleWidget {
 		pushLine(line);
 	}
 
-	void markSent(ChatLine& line) {
-		if (line.steps.size() < 2)
-			return;
-		line.steps[1].state = STEP_OK;
-		line.steps[1].title = "Rack sent the request.";
+	void markActiveSendDone(ChatLine& line) {
+		for (int i = (int) line.steps.size() - 1; i >= 0; i--) {
+			if (line.steps[i].state == STEP_RUN && line.steps[i].title.find("sends the request") != std::string::npos) {
+				line.steps[i].state = STEP_OK;
+				size_t pos = line.steps[i].title.find("sends the request");
+				line.steps[i].title.replace(pos, 17, "sent the request");
+				return;
+			}
+		}
 	}
 
 	void failChain(const std::string& detail, bool sent) {
@@ -3205,32 +4394,35 @@ struct StudioEngineerWidget : ModuleWidget {
 			line.steps[1].state = STEP_FAIL;
 			line.steps[1].title = "The request failed.";
 			line.steps[1].detail = detail;
+			line.steps[1].fullDetail = detail;
 			line.steps[1].open = true;
 			if (line.steps.size() > 2)
 				line.steps.resize(2);
 		}
 		else {
-			markSent(line);
+			markActiveSendDone(line);
 			for (int i = (int) line.steps.size() - 1; i >= 0; i--) {
-				if (line.steps[i].title == "Research." && line.steps[i].detail.empty())
+				if (line.steps[i].state == STEP_WAIT && line.steps[i].detail.empty())
 					line.steps.erase(line.steps.begin() + i);
 			}
-			int plan = -1;
-			for (int i = 0; i < (int) line.steps.size(); i++) {
-				if (line.steps[i].title.find("plan") != std::string::npos) {
-					plan = i;
-					break;
-				}
-			}
-			if (plan >= 0) {
-				line.steps[plan].state = STEP_FAIL;
-				line.steps[plan].title = "The request failed.";
-				line.steps[plan].detail = detail;
-				line.steps[plan].open = true;
-				line.steps.resize((size_t) plan + 1);
-			}
+			ChainStep failStep;
+			failStep.state = STEP_FAIL;
+			failStep.title = "The request failed.";
+			failStep.detail = clipDetail(detail);
+			failStep.fullDetail = detail;
+			failStep.open = true;
+			line.steps.push_back(failStep);
 		}
-		line.summary = "The request failed.";
+		if (permuteRun.totalApplied > 0) {
+			ChainStep undoStep;
+			undoStep.state = STEP_OK;
+			undoStep.title = "Undo restores the previous patch.";
+			line.steps.push_back(undoStep);
+			line.summary = "Rack stopped after partial changes.";
+		}
+		else {
+			line.summary = "The request failed.";
+		}
 		line.summaryState = STEP_FAIL;
 		line.open = true;
 		contentRevision++;
@@ -3241,11 +4433,12 @@ struct StudioEngineerWidget : ModuleWidget {
 		if (index < 0)
 			return;
 		ChatLine& line = lines[index];
-		markSent(line);
+		markActiveSendDone(line);
 		if (line.steps.size() >= 3) {
 			line.steps[2].state = STEP_OK;
-			line.steps[2].title = "Rack received the plan.";
+			line.steps[2].title = "Rack received the analysis.";
 			line.steps[2].detail = clipDetail(text);
+			line.steps[2].fullDetail = redactKey(text);
 			line.steps[2].open = true;
 		}
 		std::vector<std::string> names = inspectedNames(ids);
@@ -3270,51 +4463,108 @@ struct StudioEngineerWidget : ModuleWidget {
 				line.steps.push_back(step);
 			}
 		}
+		line.finalOutput = redactKey(text);
 		line.summary = "Rack completed the analysis.";
 		line.summaryState = STEP_OK;
 		line.open = true;
 		contentRevision++;
 	}
 
-	void finishPermute(const EditResult& edit) {
+	void recordRoundInChain(const RoundResult& round) {
 		int index = lastChainIndex();
 		if (index < 0)
 			return;
 		ChatLine& line = lines[index];
-		markSent(line);
-		presentResearch(line, edit.research, expectResearch);
-		int plan = -1;
-		for (int i = 0; i < (int) line.steps.size(); i++) {
-			if (line.steps[i].title.find("plan") != std::string::npos) {
-				plan = i;
-				break;
+		markActiveSendDone(line);
+
+		if (round.roundNumber == 1) {
+			if (!round.research.empty() || permuteRun.expectResearch) {
+				presentResearch(line, round.research, permuteRun.expectResearch);
+				if (!round.research.empty())
+					permuteRun.researchShown = true;
+			}
+			int plan = -1;
+			for (int i = 0; i < (int) line.steps.size(); i++) {
+				if (line.steps[i].title.find("plan") != std::string::npos) {
+					plan = i;
+					break;
+				}
+			}
+			if (plan >= 0) {
+				line.steps[plan].state = round.parseError ? STEP_FAIL : STEP_OK;
+				line.steps[plan].title = "Rack received the plan.";
+				line.steps[plan].detail = clipDetail(round.explanation);
+				line.steps[plan].fullDetail = redactKey(round.explanation);
+				line.steps[plan].open = !round.explanation.empty();
 			}
 		}
-		if (plan >= 0) {
-			line.steps[plan].state = STEP_OK;
-			line.steps[plan].title = "Rack received the plan.";
-			line.steps[plan].detail = clipDetail(edit.explanation);
-			line.steps[plan].open = !edit.explanation.empty();
+		else {
+			if (!round.research.empty() && !permuteRun.researchShown) {
+				presentResearch(line, round.research, false);
+				permuteRun.researchShown = true;
+			}
+			ChainStep planStep;
+			planStep.state = round.parseError ? STEP_FAIL : STEP_OK;
+			planStep.title = string::f("Round %d: Rack received the plan.", round.roundNumber);
+			planStep.detail = clipDetail(round.explanation);
+			planStep.fullDetail = redactKey(round.explanation);
+			planStep.open = !round.explanation.empty();
+			line.steps.push_back(planStep);
 		}
-		for (const ChainStep& step : edit.steps)
+
+		for (const ChainStep& step : round.steps)
 			line.steps.push_back(step);
-		if (edit.steps.empty()) {
-			ChainStep step;
-			step.state = STEP_FAIL;
-			step.title = "The response is not valid.";
-			step.detail = clipDetail(edit.text);
-			step.open = true;
-			line.steps.push_back(step);
-			line.summary = "The request failed.";
-			line.summaryState = STEP_FAIL;
+
+		if (round.shouldContinue) {
+			ChainStep nextStep;
+			nextStep.state = STEP_OK;
+			if (round.continueReason == "error")
+				nextStep.title = string::f("Round %d: Rack retries after an error.", round.roundNumber + 1);
+			else if (round.continueReason == "unwired")
+				nextStep.title = string::f("Round %d: Rack continues to connect new modules.", round.roundNumber + 1);
+			else
+				nextStep.title = string::f("Round %d: Rack continues the plan.", round.roundNumber + 1);
+			nextStep.detail = string::f("Rack sent round %d results back to the model.", round.roundNumber);
+			nextStep.fullDetail = redactKey(round.feedbackForModel);
+			nextStep.open = false;
+			line.steps.push_back(nextStep);
+
+			ChainStep sendNext;
+			sendNext.state = STEP_RUN;
+			sendNext.title = string::f("Round %d: Rack sends the request.", round.roundNumber + 1);
+			line.steps.push_back(sendNext);
 		}
-		else if (edit.changed) {
-			line.summary = "Rack changed the patch.";
+
+		contentRevision++;
+	}
+
+	void finishPermuteRun() {
+		commitPermuteHistory();
+		if (!permuteRun.combinedSummary.empty())
+			previousChange = permuteRun.combinedSummary;
+
+		int index = lastChainIndex();
+		if (index < 0)
+			return;
+		ChatLine& line = lines[index];
+		markActiveSendDone(line);
+
+		if (permuteRun.totalApplied > 0) {
+			ChainStep undoStep;
+			undoStep.state = STEP_OK;
+			undoStep.title = "Undo restores the previous patch.";
+			line.steps.push_back(undoStep);
+			if (permuteRun.roundsCompleted > 1)
+				line.summary = string::f("Rack changed the patch in %d rounds.", permuteRun.roundsCompleted);
+			else
+				line.summary = "Rack changed the patch.";
 			line.summaryState = STEP_OK;
+			line.finalOutput = string::trim(permuteRun.combinedSummary) + "\n\n" + signalMermaid(permuteRun.contextIds, permuteRun.addedIds);
 		}
 		else {
-			line.summary = edit.sameReason.empty() ? "No action changed the patch." : edit.sameReason;
-			line.summaryState = STEP_OK;
+			line.summary = "No action changed the patch.";
+			line.summaryState = permuteRun.totalFailures > 0 ? STEP_FAIL : STEP_OK;
+			line.finalOutput = "No action changed the patch.\n\n" + signalMermaid(permuteRun.contextIds, permuteRun.addedIds);
 		}
 		line.open = true;
 		contentRevision++;
@@ -3347,13 +4597,17 @@ struct StudioEngineerWidget : ModuleWidget {
 			userLine = request.empty() ? "Analyze the patch." : request;
 		}
 
+		std::vector<int64_t> contextIds = getAnalysisContext();
+		std::string ctxSentence = contextSentence(contextIds);
 		expectResearch = permute && promptNeedsResearch(request);
+
 		ChatLine user;
 		user.user = true;
+		user.mode = permute ? "Permute" : "Analyze";
+		user.context = ctxSentence;
 		user.text = userLine;
 		pushLine(user);
-		std::vector<int64_t> contextIds = getAnalysisContext();
-		beginChain(contextIds);
+		beginChain(contextIds, permute);
 
 		if (key.empty() && !allowsEmptyKey(url)) {
 			failChain("The API key is empty. The Help menu has the key field.", false);
@@ -3371,16 +4625,21 @@ struct StudioEngineerWidget : ModuleWidget {
 			userPrompt = "User request: none.\n\n" + userPrompt;
 		if (permute) {
 			std::string previous = previousChange.empty() ? "There is no previous change." : previousChange;
-			userPrompt = string::f("Variation: %d\nFocus: %s\nPrevious change: %s\n", thisVariation, variationFocus(thisVariation), previous.c_str()) + userPrompt;
+			if (request.empty()) {
+				userPrompt = string::f("Variation: %d\nFocus: %s\nPrevious change: %s\n", thisVariation, variationFocus(thisVariation), previous.c_str()) + userPrompt;
+			}
+			else {
+				userPrompt = string::f("Variation seed: %d\nPrevious change: %s\n", thisVariation, previous.c_str()) + userPrompt;
+			}
 			if (expectResearch)
-				userPrompt = "Write the research field first. Name the musical ideas. Then name the modules or the parameters those ideas become.\n" + userPrompt;
+				userPrompt = "Write the research field first in round 1. Name the musical or visual ideas. Then name the modules, routings, and parameters those ideas become.\n" + userPrompt;
 			if (promptWantsModules(request))
-				userPrompt = "Add the new modules first. Then add cables to the new ports.\n" + userPrompt;
+				userPrompt = "Add all needed modules first (with done: false if you need Rack to report their exact ports). Then connect every new module and tune parameters in the next round.\n" + userPrompt;
 		}
 
 		std::string systemPrompt;
 		if (permute) {
-			systemPrompt = permuteSystemPrompt(promptWantsModules(request), expectResearch);
+			systemPrompt = permuteSystemPrompt(promptWantsModules(request), expectResearch, !request.empty());
 		}
 		else {
 			systemPrompt =
@@ -3397,56 +4656,133 @@ struct StudioEngineerWidget : ModuleWidget {
 				"If the rack has no modules, say that.";
 		}
 
+		permuteRun.reset();
+		if (permute) {
+			permuteRun.complex = new history::ComplexAction;
+			permuteRun.complex->name = "permute patch";
+			permuteRun.contextIds = contextIds;
+			permuteRun.expectResearch = expectResearch;
+			permuteRun.selfModuleId = module ? module->id : -1;
+		}
+
 		{
 			std::lock_guard<std::mutex> lock(job->mutex);
 			job->busy = true;
-			job->ready = false;
-			job->ok = false;
+			job->cancelled = false;
 			job->permute = permute;
-			job->text.clear();
+			job->analyzeReady = false;
+			job->analyzeOk = false;
+			job->analyzeText.clear();
+			job->activeRoundSending = 0;
+			job->seenRoundSending = 0;
+			job->hasPendingRound = false;
+			job->roundExecuted = false;
+			job->pendingRoundNumber = 0;
+			job->pendingRoundText.clear();
+			job->continueNextRound = false;
+			job->nextUserFeedback.clear();
+			job->permuteFinished = false;
+			job->permuteFailed = false;
+			job->permuteError.clear();
 		}
 		busy = true;
 		std::shared_ptr<Job> jobRef = job;
-		std::thread([jobRef, url, key, modelName, systemPrompt, userPrompt, permute]() {
-			requestModel(jobRef, url, key, modelName, systemPrompt, userPrompt, permute);
-		}).detach();
+		if (permute) {
+			std::thread([jobRef, url, key, modelName, systemPrompt, userPrompt]() {
+				runPermuteWorker(jobRef, url, key, modelName, systemPrompt, userPrompt);
+			}).detach();
+		}
+		else {
+			std::thread([jobRef, url, key, modelName, systemPrompt, userPrompt]() {
+				runAnalyzeWorker(jobRef, url, key, modelName, systemPrompt, userPrompt);
+			}).detach();
+		}
 	}
 
 	void pollJob() {
-		std::string text;
-		bool ready = false;
-		bool ok = false;
-		bool permute = false;
+		bool analyzeReady = false;
+		bool analyzeOk = false;
+		std::string analyzeText;
+
+		bool hasPendingRound = false;
+		int pendingRoundNumber = 0;
+		std::string pendingRoundText;
+
+		bool permuteFinished = false;
+		bool permuteFailed = false;
+		std::string permuteError;
+
 		{
 			std::lock_guard<std::mutex> lock(job->mutex);
 			busy = job->busy;
-			if (!job->ready)
+
+			if (job->analyzeReady) {
+				analyzeReady = true;
+				analyzeOk = job->analyzeOk;
+				analyzeText = job->analyzeText;
+				job->analyzeReady = false;
+			}
+			else if (job->hasPendingRound) {
+				hasPendingRound = true;
+				pendingRoundNumber = job->pendingRoundNumber;
+				pendingRoundText = job->pendingRoundText;
+				job->hasPendingRound = false;
+			}
+			else if (job->permuteFailed) {
+				permuteFailed = true;
+				permuteError = job->permuteError;
+				job->permuteFailed = false;
+			}
+			else if (job->permuteFinished) {
+				permuteFinished = true;
+				job->permuteFinished = false;
+			}
+		}
+
+		if (analyzeReady) {
+			analyzeText = redactKey(analyzeText);
+			if (!analyzeOk) {
+				failChain(analyzeText.empty() ? "The request failed." : analyzeText, true);
 				return;
-			ready = true;
-			ok = job->ok;
-			permute = job->permute;
-			text = job->text;
-			job->ready = false;
-		}
-		if (!ready)
-			return;
-		text = redactKey(text);
-		if (!ok) {
-			failChain(text.empty() ? "The request failed." : text, true);
+			}
+			finishAnalyze(analyzeText, getAnalysisContext());
 			return;
 		}
-		if (!permute) {
-			finishAnalyze(text, getAnalysisContext());
+
+		if (hasPendingRound) {
+			bool continueNext = false;
+			std::string nextFeedback;
+			if (!onRack()) {
+				commitPermuteHistory();
+				failChain("The module is not on the rack.", true);
+			}
+			else {
+				RoundResult round = executePermuteRound(redactKey(pendingRoundText), pendingRoundNumber, permuteRun);
+				recordRoundInChain(round);
+				continueNext = round.shouldContinue;
+				nextFeedback = round.feedbackForModel;
+			}
+			{
+				std::lock_guard<std::mutex> lock(job->mutex);
+				job->continueNextRound = continueNext;
+				job->nextUserFeedback = nextFeedback;
+				job->roundExecuted = true;
+				job->cv.notify_one();
+			}
 			return;
 		}
-		if (!onRack()) {
-			failChain("The module is not on the rack.", true);
+
+		if (permuteFailed) {
+			commitPermuteHistory();
+			permuteError = redactKey(permuteError);
+			failChain(permuteError.empty() ? "The request failed." : permuteError, true);
 			return;
 		}
-		EditResult edit = applyPermutation(text, getAnalysisContext());
-		if (!edit.summary.empty())
-			previousChange = edit.summary;
-		finishPermute(edit);
+
+		if (permuteFinished) {
+			finishPermuteRun();
+			return;
+		}
 	}
 
 	void rememberSpan() {
@@ -3562,7 +4898,7 @@ struct StudioEngineerWidget : ModuleWidget {
 	}
 
 	void onButton(const ButtonEvent& e) override {
-		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
+		if (APP->scene && APP->scene->rack && APP->scene->rack->isSelected(this)) {
 			Widget::onButton(e);
 			if (e.isConsumed())
 				return;
