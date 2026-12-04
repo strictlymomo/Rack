@@ -61,6 +61,7 @@ static bool likelyNeutralAttenuverter(engine::ParamQuantity* pq) {
 
 static std::string paramHintText(engine::ParamQuantity* pq) {
 	std::string out;
+	// These tags steer the model toward knobs that matter and away from near-zero attenuverters.
 	if (likelyHighImpactParam(pq))
 		out += " [high-impact]";
 	if (likelyNeutralAttenuverter(pq))
@@ -90,6 +91,7 @@ std::string activeNotesRolePrompt() {
 			continue;
 		if (module->model->plugin->slug != "Core" || module->model->slug != "Notes")
 			continue;
+		// Reuse the saved Notes text as lightweight role or art-direction guidance for the agent.
 		json_t* rootJ = module->toJson();
 		if (!rootJ)
 			continue;
@@ -441,6 +443,7 @@ std::string describeSnapshot(const std::vector<int64_t>& contextIds) {
 		engine::Cable* cable = APP->engine->getCable(cableId);
 		if (!cable || !cable->outputModule || !cable->inputModule)
 			continue;
+		// For focused context, keep direct neighbors so the agent can see where selected modules feed or receive.
 		bool touch = whole || context.count(cable->outputModule->id) || context.count(cable->inputModule->id);
 		if (!touch)
 			continue;

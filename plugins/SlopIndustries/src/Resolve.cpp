@@ -271,6 +271,7 @@ bool parseLeadingNumber(const std::string& text, float* number) {
 static std::vector<std::string> candidatePortKeys(const std::string& label) {
 	std::vector<std::string> tokens = portTokens(label);
 	std::vector<std::string> keys;
+	// "LFO 6 Sine" can still match "Sine" by trying suffixes of the normalized token list.
 	for (size_t start = 0; start < tokens.size(); start++) {
 		std::string key;
 		for (size_t i = start; i < tokens.size(); i++) {
@@ -301,6 +302,7 @@ int findPortId(engine::Module* module, bool input, const std::string& label) {
 	int id = -1;
 	if (parseIdToken(want, &id) && id >= 0 && id < (int) infos.size() && infos[id])
 		return id;
+	// If a module exposes only one live port on this side, accept it as the intended target.
 	if ((int) infos.size() == 1 && infos[0])
 		return 0;
 	std::vector<std::string> wantKeys = candidatePortKeys(want);

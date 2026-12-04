@@ -138,6 +138,7 @@ static std::string realPortLines(engine::Module* module, bool onlyInput = false,
 		return "The module is missing.\n";
 	ModuleWidget* widget = APP->scene && APP->scene->rack ? APP->scene->rack->getModule(module->id) : NULL;
 	std::string text;
+	// Report only ports that Rack actually instantiated on the widget.
 	auto list = [&](bool input) {
 		text += input ? "Input ports:\n" : "Output ports:\n";
 		const std::vector<engine::PortInfo*>& infos = input ? module->inputInfos : module->outputInfos;
@@ -466,6 +467,7 @@ static ActionOutcome handleAddCable(json_t* actionJ, size_t index, PermuteRunSta
 	int outputId = findPortId(outputModule, false, outputLabel);
 	int inputId = findPortId(inputModule, true, inputLabel);
 	bool swappedDirection = false;
+	// Models often swap source and destination labels. Try the inverse once before failing.
 	if (outputId < 0 || inputId < 0) {
 		int swappedOut = findPortId(outputModule, true, outputLabel);
 		int swappedIn = findPortId(inputModule, false, inputLabel);
@@ -502,6 +504,7 @@ static ActionOutcome handleAddCable(json_t* actionJ, size_t index, PermuteRunSta
 	}
 	std::string replacedNote;
 	for (CableWidget* oldCw : existingOnInput) {
+		// The locked color means "preserve this musical decision" even if Rack could auto-replace it.
 		if (isLockedCable(oldCw)) {
 			engine::Cable* locked = oldCw->cable;
 			return makeFail("The target input has a locked cable.",

@@ -21,6 +21,8 @@
 # Ignore other plugins in this tree. Keep the Studio Engineer source.
 /plugins/*
 !/plugins/SlopIndustries/
+!/plugins/SlopIndustries/**
+/plugins/SlopIndustries/plugin.dylib
 /plugins/SlopIndustries/build/
 /plugins/SlopIndustries/dist/
 /disabledplugins
