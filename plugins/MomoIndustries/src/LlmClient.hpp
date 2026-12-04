@@ -78,7 +78,7 @@ ModelCallResult callModelOnce(
 	bool permute,
 	RequestOptions& options);
 
-void runAnalyzeWorker(std::shared_ptr<Job> job, std::string url, std::string key, std::string model, std::string systemPrompt, std::string userPrompt);
+void runAskWorker(std::shared_ptr<Job> job, std::string url, std::string key, std::string model, std::vector<ChatMessage> messages);
 void runPermuteWorker(std::shared_ptr<Job> job, std::string url, std::string key, std::string model, std::string systemPrompt, std::string userPrompt);
 
 } // namespace studio_engineer

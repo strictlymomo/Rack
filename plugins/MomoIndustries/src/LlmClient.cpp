@@ -374,11 +374,11 @@ std::string chatRequestBody(const std::string& model, const std::vector<ChatMess
 	json_t* rootJ = json_object();
 	json_object_set_new(rootJ, "model", json_string(model.c_str()));
 	if (options.includeTemperature)
-		json_object_set_new(rootJ, "temperature", json_real(permute ? 0.85 : 0.2));
+		json_object_set_new(rootJ, "temperature", json_real(permute ? 0.85 : 0.45));
 	if (options.lowReasoning)
 		json_object_set_new(rootJ, "reasoning_effort", json_string("low"));
 	const char* limitField = options.completionTokens ? "max_completion_tokens" : "max_tokens";
-	int limit = options.completionTokens ? COMPLETION_TOKEN_BUDGET : (permute ? 3200 : 1400);
+	int limit = options.completionTokens ? COMPLETION_TOKEN_BUDGET : (permute ? 3200 : 2800);
 	json_object_set_new(rootJ, limitField, json_integer(limit));
 
 	json_t* messagesJ = json_array();
@@ -498,12 +498,8 @@ ModelCallResult callModelOnce(
 }
 
 
-void runAnalyzeWorker(std::shared_ptr<Job> job, std::string url, std::string key, std::string model, std::string systemPrompt, std::string userPrompt) {
+void runAskWorker(std::shared_ptr<Job> job, std::string url, std::string key, std::string model, std::vector<ChatMessage> messages) {
 	RequestOptions options = defaultRequestOptions(model);
-	std::vector<ChatMessage> messages = {
-		{"system", systemPrompt},
-		{"user", userPrompt}
-	};
 	ModelCallResult res = callModelOnce(url, key, model, messages, false, options);
 	std::lock_guard<std::mutex> lock(job->mutex);
 	job->busy = false;

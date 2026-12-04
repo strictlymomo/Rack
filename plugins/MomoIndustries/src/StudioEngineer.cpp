@@ -30,8 +30,8 @@ static const float ROW_DRAG_H = 8.f;
 
 std::string clipDetail(const std::string& text) {
 	std::string detail = redactKey(text);
-	if (detail.size() > 6000) {
-		detail.resize(6000);
+	if (detail.size() > 12000) {
+		detail.resize(12000);
 		detail += "\nThe text is truncated.";
 	}
 	return detail;
@@ -259,6 +259,7 @@ struct StudioEngineerWidget : ModuleWidget {
 	bool busy = false;
 	bool apiOk = false;
 	bool expectResearch = false;
+	bool askHasUserRequest = false;
 	bool edgeDrag = false;
 	bool fixViewportSpan = false;
 	double copiedUntil = 0.0;
@@ -509,7 +510,7 @@ struct StudioEngineerWidget : ModuleWidget {
 		ChatLine line;
 		line.chain = true;
 		line.open = true;
-		line.mode = permute ? "Permute" : "Analyze";
+		line.mode = permute ? "Permute" : "Ask";
 		line.context = contextSentence(ids);
 		line.summary = "The request is in progress.";
 		line.summaryState = STEP_RUN;
@@ -541,7 +542,7 @@ struct StudioEngineerWidget : ModuleWidget {
 		planStep.state = STEP_WAIT;
 		planStep.kind = STEP_KIND_PLAN;
 		planStep.roundNumber = 1;
-		planStep.title = "Rack receives the plan.";
+		planStep.title = permute ? "Rack receives the plan." : "Rack receives the answer.";
 		line.steps.push_back(planStep);
 
 		pushLine(line);
@@ -607,7 +608,7 @@ struct StudioEngineerWidget : ModuleWidget {
 		contentRevision++;
 	}
 
-	void finishAnalyze(const std::string& text, const std::vector<int64_t>& ids) {
+	void finishAsk(const std::string& text, const std::vector<int64_t>& ids, bool hasUserRequest) {
 		int index = lastChainIndex();
 		if (index < 0)
 			return;
@@ -616,41 +617,90 @@ struct StudioEngineerWidget : ModuleWidget {
 		int planIdx = findStepByKind(line, STEP_KIND_PLAN);
 		if (planIdx >= 0) {
 			line.steps[planIdx].state = STEP_OK;
-			line.steps[planIdx].title = "Rack received the analysis.";
+			line.steps[planIdx].title = hasUserRequest ? "Rack received the answer." : "Rack received the analysis.";
 			line.steps[planIdx].detail = clipDetail(text);
 			line.steps[planIdx].fullDetail = redactKey(text);
 			line.steps[planIdx].open = true;
 		}
-		std::vector<std::string> names = inspectedNames(ids);
-		if (names.empty()) {
-			ChainStep step;
-			step.state = STEP_OK;
-			step.kind = STEP_KIND_ACTION;
-			step.title = "The rack has no modules.";
-			line.steps.push_back(step);
-		}
-		else {
-			int shown = std::min(12, (int) names.size());
-			for (int i = 0; i < shown; i++) {
+		if (!hasUserRequest) {
+			std::vector<std::string> names = inspectedNames(ids);
+			if (names.empty()) {
 				ChainStep step;
 				step.state = STEP_OK;
 				step.kind = STEP_KIND_ACTION;
-				step.title = "Rack inspected " + names[i] + ".";
+				step.title = "The rack has no modules.";
 				line.steps.push_back(step);
 			}
-			if ((int) names.size() > shown) {
-				ChainStep step;
-				step.state = STEP_OK;
-				step.kind = STEP_KIND_ACTION;
-				step.title = string::f("Rack inspected %d more modules.", (int) names.size() - shown);
-				line.steps.push_back(step);
+			else {
+				int shown = std::min(12, (int) names.size());
+				for (int i = 0; i < shown; i++) {
+					ChainStep step;
+					step.state = STEP_OK;
+					step.kind = STEP_KIND_ACTION;
+					step.title = "Rack inspected " + names[i] + ".";
+					line.steps.push_back(step);
+				}
+				if ((int) names.size() > shown) {
+					ChainStep step;
+					step.state = STEP_OK;
+					step.kind = STEP_KIND_ACTION;
+					step.title = string::f("Rack inspected %d more modules.", (int) names.size() - shown);
+					line.steps.push_back(step);
+				}
 			}
 		}
 		line.finalOutput = redactKey(text);
-		line.summary = "Rack completed the analysis.";
+		line.summary = hasUserRequest ? "Rack answered the request." : "Rack completed the analysis.";
 		line.summaryState = STEP_OK;
 		line.open = true;
 		contentRevision++;
+	}
+
+	std::vector<ChatMessage> buildAskMessages(const std::string& systemPrompt, const std::string& userPrompt) const {
+		std::vector<ChatMessage> messages;
+		messages.push_back({"system", systemPrompt});
+
+		struct TurnPair {
+			std::string user;
+			std::string assistant;
+		};
+		std::vector<TurnPair> turns;
+		for (size_t i = 0; i + 1 < lines.size(); i++) {
+			const ChatLine& u = lines[i];
+			const ChatLine& a = lines[i + 1];
+			if (!u.user || !a.chain || a.summaryState != STEP_OK)
+				continue;
+			std::string uText = string::trim(u.text);
+			std::string aText = string::trim(a.finalOutput);
+			if (uText.empty() || aText.empty())
+				continue;
+			if (aText.size() > 3000) {
+				aText.resize(3000);
+				aText += "\n...";
+			}
+			turns.push_back({uText, aText});
+		}
+
+		const size_t maxTurns = 6;
+		const size_t maxHistoryChars = 16000;
+		size_t startIdx = turns.size() > maxTurns ? (turns.size() - maxTurns) : 0;
+		size_t totalChars = 0;
+		size_t firstIncluded = turns.size();
+		for (size_t i = turns.size(); i > startIdx; i--) {
+			const TurnPair& pair = turns[i - 1];
+			size_t pairChars = pair.user.size() + pair.assistant.size();
+			if (totalChars + pairChars > maxHistoryChars && firstIncluded < turns.size())
+				break;
+			totalChars += pairChars;
+			firstIncluded = i - 1;
+		}
+		for (size_t i = firstIncluded; i < turns.size(); i++) {
+			messages.push_back({"user", turns[i].user});
+			messages.push_back({"assistant", turns[i].assistant});
+		}
+
+		messages.push_back({"user", userPrompt});
+		return messages;
 	}
 
 	void recordRoundInChain(const RoundResult& round) {
@@ -785,10 +835,11 @@ struct StudioEngineerWidget : ModuleWidget {
 		std::vector<int64_t> contextIds = getAnalysisContext();
 		std::string ctxSentence = contextSentence(contextIds);
 		expectResearch = permute && promptNeedsResearch(request);
+		askHasUserRequest = !permute && !request.empty();
 
 		ChatLine user;
 		user.user = true;
-		user.mode = permute ? "Permute" : "Analyze";
+		user.mode = permute ? "Permute" : "Ask";
 		user.context = ctxSentence;
 		user.text = userLine;
 		pushLine(user);
@@ -804,11 +855,11 @@ struct StudioEngineerWidget : ModuleWidget {
 
 		std::string snapshot = describeSnapshot(contextIds);
 		std::string userPrompt = snapshot;
-		if (!request.empty())
-			userPrompt = "User request: " + request + "\n\n" + userPrompt;
-		else
-			userPrompt = "User request: none.\n\n" + userPrompt;
 		if (permute) {
+			if (!request.empty())
+				userPrompt = "User request: " + request + "\n\n" + userPrompt;
+			else
+				userPrompt = "User request: none.\n\n" + userPrompt;
 			std::string previous = previousChange.empty() ? "There is no previous change." : previousChange;
 			if (request.empty()) {
 				userPrompt = string::f("Variation: %d\nFocus: %s\nPrevious change: %s\n", thisVariation, variationFocus(thisVariation), previous.c_str()) + userPrompt;
@@ -821,10 +872,13 @@ struct StudioEngineerWidget : ModuleWidget {
 			if (promptWantsModules(request))
 				userPrompt = "Add all needed modules first (with done: false if you need Rack to report their exact ports). Then connect every new module and tune parameters in the next round.\n" + userPrompt;
 		}
+		else {
+			userPrompt = "User question: " + (request.empty() ? std::string("Analyze the patch.") : request) + "\n\n" + userPrompt;
+		}
 
 		std::string systemPrompt = permute
 			? permuteSystemPrompt(promptWantsModules(request), expectResearch, !request.empty())
-			: analyzeSystemPrompt();
+			: askSystemPrompt(!request.empty());
 
 		permuteRun.reset();
 		if (permute) {
@@ -853,8 +907,9 @@ struct StudioEngineerWidget : ModuleWidget {
 			}).detach();
 		}
 		else {
-			std::thread([jobRef, url, key, modelName, systemPrompt, userPrompt]() {
-				runAnalyzeWorker(jobRef, url, key, modelName, systemPrompt, userPrompt);
+			std::vector<ChatMessage> askMessages = buildAskMessages(systemPrompt, userPrompt);
+			std::thread([jobRef, url, key, modelName, askMessages]() {
+				runAskWorker(jobRef, url, key, modelName, askMessages);
 			}).detach();
 		}
 	}
@@ -905,7 +960,7 @@ struct StudioEngineerWidget : ModuleWidget {
 					if (ev.permute)
 						finishPermuteRun();
 					else
-						finishAnalyze(redactKey(ev.text), getAnalysisContext());
+						finishAsk(redactKey(ev.text), getAnalysisContext(), askHasUserRequest);
 					break;
 				}
 			}

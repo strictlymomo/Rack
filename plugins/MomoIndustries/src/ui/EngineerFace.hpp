@@ -43,7 +43,7 @@ struct EngineerFace : rack::widget::Widget {
 	Transcript* transcript = NULL;
 	PromptField* prompt = NULL;
 	SendButton* sendButton = NULL;
-	rack::math::Rect analyzeBox;
+	rack::math::Rect askBox;
 	rack::math::Rect permuteBox;
 	rack::math::Rect copyBox;
 	rack::math::Rect expandBox;

@@ -660,19 +660,28 @@ std::string permuteSystemPrompt(bool wantsModules, bool wantsResearch, bool hasU
 }
 
 
-std::string analyzeSystemPrompt() {
-	return
-		"You explain a VCV Rack Eurorack patch. "
-		"The user message is a snapshot of the rack. "
-		"Explain the signal from the sources to the audio output. "
-		"Use short sentences. Do not use contractions. Do not use -ing verb forms. "
-		"Use only these modals: can, will, must. "
-		"Do not invent modules, cables, or values. "
-		"Name each module that you mention. "
-		"Voltages are one moment in time. "
-		"Do not include a Mermaid diagram. "
-		"If the user request is present, answer that request. "
-		"If the rack has no modules, say that.";
+std::string askSystemPrompt(bool hasUserRequest) {
+	std::string text =
+		"You are a knowledgeable modular synthesizer and video synthesizer engineer inside VCV Rack. "
+		"The user message includes a live snapshot of the current rack (modules, ports, parameters, cables, voltages at one moment in time, and the installed module catalog). ";
+	if (hasUserRequest) {
+		text +=
+			"Answer the user's question directly and thoroughly. "
+			"Adapt your structure to fit the question: you can analyze signal flow, diagnose problems (silence, tuning, clipping, routing, missing triggers), explain module roles or synthesis concepts, compare approaches, or brainstorm creative patch ideas and variations. ";
+	}
+	else {
+		text +=
+			"Give a clear, thorough analysis of the patch. "
+			"Trace the signal and modulation paths from sources through processors to audio or video outputs, highlight notable parameter settings, and point out interesting behaviors or potential issues (such as silent paths, missing triggers, unwired modules, or clipping). ";
+	}
+	text +=
+		"When describing the current patch, stick strictly to the modules, cables, parameters, and voltages present in the snapshot, and name each module you refer to. "
+		"When offering ideas, troubleshooting fixes, or creative directions, you can propose new connections, parameter adjustments, or modules from the installed module catalog, as long as you clearly label them as suggestions rather than current patch state. "
+		"Write in clear, natural plain text (short paragraphs or plain bullet lists when helpful; avoid heavy Markdown tables or unnecessary code fences). "
+		"Include a Mermaid diagram only if the user asks for one. "
+		"Remember that snapshot voltages are a single instant in time. "
+		"If the rack has no modules, say so.";
+	return text;
 }
 
 } // namespace studio_engineer

@@ -97,9 +97,9 @@ void EngineerFace::layoutHeader(NVGcontext* vg) {
 	expandBox = math::Rect(math::Vec(iconRight - iconW, 0.f), math::Vec(iconW, iconH));
 	copyBox = math::Rect(math::Vec(expandBox.pos.x - 2.f - iconW, 0.f), math::Vec(iconW, iconH));
 	float right = copyBox.pos.x - 10.f;
-	float analyzeW = widthOf("Analyze");
-	analyzeBox = math::Rect(math::Vec(right - analyzeW, 0.f), math::Vec(analyzeW + 2.f, HEADER_H));
-	right = analyzeBox.pos.x - 12.f;
+	float askW = widthOf("Ask");
+	askBox = math::Rect(math::Vec(right - askW, 0.f), math::Vec(askW + 2.f, HEADER_H));
+	right = askBox.pos.x - 12.f;
 	float permuteW = widthOf("Permute");
 	permuteBox = math::Rect(math::Vec(right - permuteW, 0.f), math::Vec(permuteW + 2.f, HEADER_H));
 	cachedTitleW = widthOf("Studio Engineer");
@@ -177,7 +177,7 @@ void EngineerFace::drawHeader(NVGcontext* vg) {
 	};
 	bool permute = permuteMode && *permuteMode;
 	modeText("Permute", permuteBox, permute);
-	modeText("Analyze", analyzeBox, !permute);
+	modeText("Ask", askBox, !permute);
 	bool copied = copiedUntil && (*copiedUntil > system::getTime());
 	bool hasLines = lines && !lines->empty();
 	NVGcolor copyColor = copied ? TEXT_TITLE : (hasLines ? TEXT_DETAIL : TEXT_MUTED);
@@ -230,7 +230,7 @@ void EngineerFace::onButton(const ButtonEvent& e) {
 	Widget::onButton(e);
 	if (!e.isPropagating() || e.action != GLFW_PRESS || e.button != GLFW_MOUSE_BUTTON_LEFT)
 		return;
-	if (analyzeBox.contains(e.pos)) {
+	if (askBox.contains(e.pos)) {
 		if (onMode)
 			onMode(false);
 		e.consume(this);

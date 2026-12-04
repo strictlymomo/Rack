@@ -33,14 +33,25 @@ NVGcolor summaryColor(StepState state) {
 		return TEXT_FAIL;
 	if (state == STEP_RUN || state == STEP_WAIT)
 		return TEXT_MUTED;
-	return TEXT_TITLE;
+	return TEXT_DETAIL;
 }
 
 
 NVGcolor stepTitleColor(StepState state) {
 	if (state == STEP_FAIL)
 		return TEXT_FAIL;
-	return TEXT_TITLE;
+	if (state == STEP_RUN || state == STEP_WAIT)
+		return TEXT_MUTED;
+	return TEXT_DETAIL;
+}
+
+
+NVGcolor stepDetailColor(const ChainStep& step) {
+	if (step.kind == STEP_KIND_PLAN || step.kind == STEP_KIND_RESEARCH)
+		return TEXT_TITLE;
+	if (step.kind == STEP_KIND_ERROR || step.state == STEP_FAIL)
+		return TEXT_TITLE;
+	return TEXT_MUTED;
 }
 
 

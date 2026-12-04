@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstddef>
 #include <functional>
+#include <string>
 #include <vector>
 
 #include <rack.hpp>
@@ -13,25 +15,38 @@ namespace studio_engineer {
 struct ChainHit {
 	int line = -1;
 	int step = -1;
+	float markRightX = 0.f;
 	rack::math::Rect box;
 };
 
 
 struct Transcript : rack::widget::Widget {
-	struct CachedStepLayout {
+	struct VisualRow {
+		float x = 0.f;
 		float y = 0.f;
-		float stepH = 16.f;
-		float detailY = 0.f;
+		float width = 0.f;
+		float height = 15.f;
+		size_t textStart = 0;
+		size_t textEnd = 0;
+		size_t blockStart = 0;
+		size_t blockEnd = 0;
+		bool bold = false;
+		NVGcolor color;
 	};
 
-	struct CachedLineLayout {
-		bool chain = false;
+	struct CachedRule {
+		float x = 0.f;
+		float top = 0.f;
+		float bottom = 0.f;
+	};
+
+	struct CachedMark {
+		float x = 0.f;
 		float y = 0.f;
-		float textW = 20.f;
-		float bodyW = 20.f;
-		float ruleTop = 0.f;
-		float ruleBottom = 0.f;
-		std::vector<CachedStepLayout> steps;
+		StepState state = STEP_OK;
+		bool open = false;
+		bool summary = false;
+		NVGcolor color;
 	};
 
 	std::vector<ChatLine>* lines = NULL;
@@ -48,13 +63,44 @@ struct Transcript : rack::widget::Widget {
 	int cachedLayoutRevision = -1;
 	float cachedWidth = -1.f;
 	float cachedContentH = 28.f;
-	std::vector<CachedLineLayout> cachedLines;
+	std::string plainText;
+	std::vector<VisualRow> visualRows;
+	std::vector<CachedRule> cachedRules;
+	std::vector<CachedMark> cachedMarks;
+
+	// Text selection state (byte offsets into plainText).
+	size_t selAnchor = 0;
+	size_t selCursor = 0;
+	bool draggingSelect = false;
+	bool dragMoved = false;
+	bool suppressToggleOnRelease = false;
+	rack::math::Vec pressPos;
+	int pressHitLine = -1;
+	int pressHitStep = -1;
+	double lastDoubleClickTime = -10.0;
 
 	bool isLayoutDirty(float width) const;
 	void rebuildLayout(NVGcontext* vg, float width);
+
+	void clampSelection();
+	bool hasSelection() const;
+	std::string selectedText() const;
+	void copySelection() const;
+	void copyAllVisible() const;
+	void selectAll();
+	void clearSelection();
+	void selectWordAt(size_t pos);
+	void selectBlockAt(size_t pos);
+	size_t textIndexAt(rack::math::Vec pos) const;
+	void createContextMenu();
+
 	void step() override;
 	void draw(const DrawArgs& args) override;
 	void onButton(const ButtonEvent& e) override;
+	void onDoubleClick(const DoubleClickEvent& e) override;
+	void onDragMove(const DragMoveEvent& e) override;
+	void onDragEnd(const DragEndEvent& e) override;
+	void onSelectKey(const SelectKeyEvent& e) override;
 };
 
 

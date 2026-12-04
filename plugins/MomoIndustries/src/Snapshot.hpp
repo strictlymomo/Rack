@@ -30,6 +30,6 @@ const char* variationFocus(int variation);
 bool promptNeedsResearch(const std::string& request);
 bool promptWantsModules(const std::string& request);
 std::string permuteSystemPrompt(bool wantsModules, bool wantsResearch, bool hasUserRequest);
-std::string analyzeSystemPrompt();
+std::string askSystemPrompt(bool hasUserRequest);
 
 } // namespace studio_engineer
