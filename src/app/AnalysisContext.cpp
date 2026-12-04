@@ -17,6 +17,7 @@ namespace app {
 
 
 static std::vector<int64_t> contextIds;
+static int64_t hoveredModuleId = -1;
 
 
 static bool sameIds(std::vector<int64_t> a, std::vector<int64_t> b) {
@@ -119,6 +120,23 @@ bool isModuleInAnalysisContext(ModuleWidget* moduleWidget) {
 
 bool isSelectionTheAnalysisContext() {
 	return sameIds(idsFromWidgets(selectedWidgets()), getAnalysisContext());
+}
+
+
+void setHoveredAnalysisModule(int64_t moduleId) {
+	hoveredModuleId = moduleId;
+}
+
+
+int64_t getHoveredAnalysisModule() {
+	if (hoveredModuleId >= 0 && APP->engine && !APP->engine->getModule(hoveredModuleId))
+		hoveredModuleId = -1;
+	return hoveredModuleId;
+}
+
+
+void clearHoveredAnalysisModule() {
+	hoveredModuleId = -1;
 }
 
 

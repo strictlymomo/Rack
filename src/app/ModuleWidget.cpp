@@ -284,6 +284,15 @@ void ModuleWidget::draw(const DrawArgs& args) {
 		nvgStrokeColor(args.vg, nvgRGBAf(1, 0, 0, 0.5));
 		nvgStroke(args.vg);
 	}
+	else if (module && module->id == app::getHoveredAnalysisModule()) {
+		nvgBeginPath(args.vg);
+		nvgRect(args.vg, 0.0, 0.0, VEC_ARGS(box.size));
+		nvgFillColor(args.vg, nvgRGBAf(0.25f, 0.6f, 1.0f, 0.12f));
+		nvgFill(args.vg);
+		nvgStrokeWidth(args.vg, 2.0);
+		nvgStrokeColor(args.vg, nvgRGBAf(0.25f, 0.6f, 1.0f, 0.7f));
+		nvgStroke(args.vg);
+	}
 
 	nvgResetScissor(args.vg);
 }

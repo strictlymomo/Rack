@@ -26,6 +26,12 @@ struct CopyHit {
 };
 
 
+struct ModuleRefHit {
+	int64_t moduleId = -1;
+	rack::math::Rect box;
+};
+
+
 struct Transcript : rack::widget::Widget {
 	struct VisualRow {
 		float x = 0.f;
@@ -65,6 +71,8 @@ struct Transcript : rack::widget::Widget {
 	std::function<void(int)> onCopyLine;
 	std::vector<ChainHit> hits;
 	std::vector<CopyHit> copyHits;
+	std::vector<ModuleRefHit> moduleRefHits;
+	int64_t hoveredModuleId = -1;
 
 	bool layoutValid = false;
 	const std::vector<ChatLine>* cachedLinesPtr = NULL;
@@ -102,10 +110,13 @@ struct Transcript : rack::widget::Widget {
 	void selectBlockAt(size_t pos);
 	size_t textIndexAt(rack::math::Vec pos) const;
 	void createContextMenu();
+	void updateHoveredModule(rack::math::Vec pos);
 
 	void step() override;
 	void draw(const DrawArgs& args) override;
 	void onButton(const ButtonEvent& e) override;
+	void onHover(const HoverEvent& e) override;
+	void onLeave(const LeaveEvent& e) override;
 	void onDoubleClick(const DoubleClickEvent& e) override;
 	void onDragMove(const DragMoveEvent& e) override;
 	void onDragEnd(const DragEndEvent& e) override;

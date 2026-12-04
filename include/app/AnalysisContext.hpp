@@ -30,6 +30,9 @@ int setAnalysisContextFromModule(ModuleWidget* moduleWidget);
 
 bool isModuleInAnalysisContext(ModuleWidget* moduleWidget);
 bool isSelectionTheAnalysisContext();
+void setHoveredAnalysisModule(int64_t moduleId);
+int64_t getHoveredAnalysisModule();
+void clearHoveredAnalysisModule();
 
 /** Command+A selects all modules. Command+Shift+A clears the selection.
 The analysis context uses Command+Option+A, and Ctrl+Alt+A on Windows and Linux.

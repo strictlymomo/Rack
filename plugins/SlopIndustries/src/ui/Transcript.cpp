@@ -1,8 +1,11 @@
 #include "Transcript.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cmath>
+#include <regex>
 
+#include <app/AnalysisContext.hpp>
 #include "Icons.hpp"
 
 
@@ -14,6 +17,28 @@ namespace {
 
 bool isTranscriptWordByte(unsigned char c) {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80;
+}
+
+
+static bool parseModuleRefAt(const std::string& text, size_t openPos, size_t* refStart, size_t* refEnd, int64_t* moduleId) {
+	static const std::string needle = "(module ";
+	if (openPos >= text.size() || text.compare(openPos, needle.size(), needle) != 0)
+		return false;
+	size_t numberStart = openPos + needle.size();
+	size_t numberEnd = numberStart;
+	while (numberEnd < text.size() && text[numberEnd] >= '0' && text[numberEnd] <= '9')
+		numberEnd++;
+	if (numberEnd == numberStart || numberEnd >= text.size() || text[numberEnd] != ')')
+		return false;
+	size_t start = openPos;
+	while (start > 0 && text[start - 1] != '\n')
+		start--;
+	if (start + 2 <= openPos && text.compare(start, 2, "- ") == 0)
+		start += 2;
+	*refStart = start;
+	*refEnd = numberEnd + 1;
+	*moduleId = std::strtoll(text.substr(numberStart, numberEnd - numberStart).c_str(), NULL, 10);
+	return *moduleId >= 0;
 }
 
 
@@ -73,6 +98,7 @@ void Transcript::rebuildLayout(NVGcontext* vg, float width) {
 
 	hits.clear();
 	copyHits.clear();
+	moduleRefHits.clear();
 	plainText.clear();
 	visualRows.clear();
 	cachedRules.clear();
@@ -257,6 +283,38 @@ void Transcript::rebuildLayout(NVGcontext* vg, float width) {
 
 	if (vg)
 		nvgRestore(vg);
+
+	if (fontOk && vg && !plainText.empty()) {
+		for (size_t openPos = 0; openPos < plainText.size(); openPos++) {
+			if (plainText[openPos] != '(')
+				continue;
+			size_t refStart = 0;
+			size_t refEnd = 0;
+			int64_t moduleId = -1;
+			if (!parseModuleRefAt(plainText, openPos, &refStart, &refEnd, &moduleId))
+				continue;
+			for (const VisualRow& row : visualRows) {
+				if (refEnd <= row.textStart || refStart >= row.textEnd)
+					continue;
+				size_t segStart = std::max(refStart, row.textStart);
+				size_t segEnd = std::min(refEnd, row.textEnd);
+				if (segEnd <= segStart)
+					continue;
+				const char* base = plainText.c_str() + row.textStart;
+				float x0 = row.x;
+				if (segStart > row.textStart)
+					x0 += nvgTextBounds(vg, 0.f, 0.f, base, plainText.c_str() + segStart, NULL);
+				float x1 = row.x + row.width;
+				if (segEnd < row.textEnd)
+					x1 = row.x + nvgTextBounds(vg, 0.f, 0.f, base, plainText.c_str() + segEnd, NULL);
+				ModuleRefHit hit;
+				hit.moduleId = moduleId;
+				hit.box = math::Rect(math::Vec(x0, row.y - 1.f), math::Vec(std::max(3.f, x1 - x0), row.height));
+				moduleRefHits.push_back(hit);
+			}
+			openPos = refEnd - 1;
+		}
+	}
 
 	cachedContentH = y + 4.f;
 	layoutValid = fontOk;
@@ -450,6 +508,24 @@ void Transcript::createContextMenu() {
 }
 
 
+void Transcript::updateHoveredModule(math::Vec pos) {
+	int64_t nextId = -1;
+	for (const ModuleRefHit& hit : moduleRefHits) {
+		if (hit.box.contains(pos)) {
+			nextId = hit.moduleId;
+			break;
+		}
+	}
+	if (nextId == hoveredModuleId)
+		return;
+	hoveredModuleId = nextId;
+	if (hoveredModuleId >= 0)
+		app::setHoveredAnalysisModule(hoveredModuleId);
+	else
+		app::clearHoveredAnalysisModule();
+}
+
+
 void Transcript::step() {
 	Widget::step();
 	if (revision && seenRevision != *revision) {
@@ -467,6 +543,19 @@ void Transcript::step() {
 	if (isLayoutDirty(box.size.x) && APP->window && APP->window->vg)
 		rebuildLayout(APP->window->vg, box.size.x);
 	box.size.y = std::max(cachedContentH, viewH);
+}
+
+
+void Transcript::onHover(const HoverEvent& e) {
+	updateHoveredModule(e.pos);
+	Widget::onHover(e);
+}
+
+
+void Transcript::onLeave(const LeaveEvent& e) {
+	hoveredModuleId = -1;
+	app::clearHoveredAnalysisModule();
+	Widget::onLeave(e);
 }
 
 
@@ -545,6 +634,25 @@ void Transcript::draw(const DrawArgs& args) {
 				nvgFill(args.vg);
 			}
 		}
+	}
+
+	for (const ModuleRefHit& hit : moduleRefHits) {
+		bool hovered = hit.moduleId == hoveredModuleId;
+		NVGcolor tone = hovered ? TEXT_TITLE : TEXT_DETAIL;
+		if (hovered) {
+			NVGcolor fill = tone;
+			fill.a = 0.12f;
+			nvgBeginPath(args.vg);
+			nvgRoundedRect(args.vg, hit.box.pos.x - 1.f, hit.box.pos.y, hit.box.size.x + 2.f, hit.box.size.y - 1.f, 2.f);
+			nvgFillColor(args.vg, fill);
+			nvgFill(args.vg);
+		}
+		nvgBeginPath(args.vg);
+		nvgMoveTo(args.vg, hit.box.pos.x, hit.box.pos.y + hit.box.size.y - 1.f);
+		nvgLineTo(args.vg, hit.box.pos.x + hit.box.size.x, hit.box.pos.y + hit.box.size.y - 1.f);
+		nvgStrokeColor(args.vg, tone);
+		nvgStrokeWidth(args.vg, hovered ? 1.6f : 1.f);
+		nvgStroke(args.vg);
 	}
 
 	// Draw wrapped text rows.
