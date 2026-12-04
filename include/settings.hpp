@@ -89,6 +89,10 @@ extern std::list<std::string> recentPatchPaths;
 extern std::vector<NVGcolor> cableColors;
 extern std::vector<std::string> cableLabels;
 extern bool cableAutoRotate;
+/** Hex string of the cable color that the agent must not touch. Empty disables the lock. */
+extern std::string lockedCableColor;
+/** Hex string of the cable color that the agent uses for new cables. */
+extern std::string agentCableColor;
 extern bool autoCheckUpdates;
 extern bool verifyHttpsCerts;
 extern bool showTipsOnLaunch;

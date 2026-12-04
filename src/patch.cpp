@@ -23,7 +23,7 @@ namespace patch {
 static const char PATCH_FILTERS[] = "VCV Rack patch (.vcv):vcv";
 
 
-static void appendMomoModules();
+static void appendSlopModules();
 
 
 struct Manager::Internal {
@@ -337,7 +337,7 @@ void Manager::loadTemplate() {
 
 			clear();
 			clearAutosave();
-			appendMomoModules();
+			appendSlopModules();
 		}
 	}
 
@@ -470,21 +470,21 @@ void Manager::disconnectDialog() {
 }
 
 
-static bool momoModulePresent(const std::string& modelSlug) {
+static bool slopModulePresent(const std::string& modelSlug) {
 	if (!APP->engine)
 		return false;
 	for (int64_t id : APP->engine->getModuleIds()) {
 		engine::Module* module = APP->engine->getModule(id);
 		if (!module || !module->model || !module->model->plugin)
 			continue;
-		if (module->model->plugin->slug == "MomoIndustries" && module->model->slug == modelSlug)
+		if (module->model->plugin->slug == "SlopIndustries" && module->model->slug == modelSlug)
 			return true;
 	}
 	return false;
 }
 
 
-static math::Vec momoAppendGridPos() {
+static math::Vec slopAppendGridPos() {
 	float right = 0.f;
 	float top = 0.f;
 	bool any = false;
@@ -503,7 +503,7 @@ static math::Vec momoAppendGridPos() {
 }
 
 
-static void momoPlaceModule(app::ModuleWidget* mw, math::Vec gridPos) {
+static void slopPlaceModule(app::ModuleWidget* mw, math::Vec gridPos) {
 	math::Vec pixel = gridPos * app::RACK_GRID_SIZE + app::RACK_OFFSET;
 	math::Rect want(pixel, mw->box.size);
 	bool free = true;
@@ -520,13 +520,13 @@ static void momoPlaceModule(app::ModuleWidget* mw, math::Vec gridPos) {
 }
 
 
-static void appendMomoModule(history::ComplexAction* action, const char* modelSlug) {
-	if (momoModulePresent(modelSlug))
+static void appendSlopModule(history::ComplexAction* action, const char* modelSlug) {
+	if (slopModulePresent(modelSlug))
 		return;
 
-	plugin::Model* model = plugin::getModel("MomoIndustries", modelSlug);
+	plugin::Model* model = plugin::getModel("SlopIndustries", modelSlug);
 	if (!model) {
-		WARN("Cannot add Momo Industries module %s.", modelSlug);
+		WARN("Cannot add Slop Industries module %s.", modelSlug);
 		return;
 	}
 
@@ -537,7 +537,7 @@ static void appendMomoModule(history::ComplexAction* action, const char* modelSl
 
 		INFO("Creating module widget %s", model->getFullName().c_str());
 		app::ModuleWidget* mw = model->createModuleWidget(module);
-		momoPlaceModule(mw, momoAppendGridPos());
+		slopPlaceModule(mw, slopAppendGridPos());
 		APP->scene->rack->addModule(mw);
 
 		history::ModuleAdd* add = new history::ModuleAdd;
@@ -545,19 +545,19 @@ static void appendMomoModule(history::ComplexAction* action, const char* modelSl
 		action->push(add);
 	}
 	catch (Exception& e) {
-		WARN("Cannot add Momo Industries module %s: %s", modelSlug, e.what());
+		WARN("Cannot add Slop Industries module %s: %s", modelSlug, e.what());
 	}
 }
 
 
-static void appendMomoModules() {
+static void appendSlopModules() {
 	if (!APP->scene || !APP->scene->rack || !APP->engine || !APP->history)
 		return;
 
 	history::ComplexAction* action = new history::ComplexAction;
 	action->name = "add module";
-	appendMomoModule(action, "CableList");
-	appendMomoModule(action, "StudioEngineer");
+	appendSlopModule(action, "CableList");
+	appendSlopModule(action, "SloppyStudioEngineer");
 	if (action->isEmpty())
 		delete action;
 	else
@@ -625,6 +625,29 @@ void Manager::fromJson(json_t* rootJ) {
 	if (pathJ)
 		path = json_string_value(pathJ);
 
+	// Migrate legacy Momo Industries patch data before Engine sees the modules.
+	json_t* modulesJ = json_object_get(rootJ, "modules");
+	if (json_is_array(modulesJ)) {
+		size_t moduleIndex;
+		json_t* moduleJ;
+		json_array_foreach(modulesJ, moduleIndex, moduleJ) {
+			if (!json_is_object(moduleJ))
+				continue;
+			json_t* pluginJ = json_object_get(moduleJ, "plugin");
+			if (json_is_string(pluginJ)) {
+				std::string pluginSlug = json_string_value(pluginJ);
+				if (pluginSlug == "MomoIndustries")
+					json_object_set_new(moduleJ, "plugin", json_string("SlopIndustries"));
+			}
+			json_t* modelJ = json_object_get(moduleJ, "model");
+			if (json_is_string(modelJ)) {
+				std::string modelSlug = json_string_value(modelJ);
+				if (modelSlug == "StudioEngineer")
+					json_object_set_new(moduleJ, "model", json_string("SloppyStudioEngineer"));
+			}
+		}
+	}
+
 	// unsaved
 	json_t* unsavedJ = json_object_get(rootJ, "unsaved");
 	if (!unsavedJ)
@@ -658,8 +681,8 @@ void Manager::fromJson(json_t* rootJ) {
 	// At this point, ModuleWidgets and CableWidgets should own all Modules and Cables.
 	// TODO Assert this
 
-	// Keep both Momo Industries modules in memory. Do not write the patch file here.
-	appendMomoModules();
+	// Keep both Slop Industries modules in memory. Do not write the patch file here.
+	appendSlopModules();
 }
 
 
@@ -682,11 +705,15 @@ bool Manager::checkUnavailableModulesJson(json_t* rootJ) {
 			if (!pluginSlugJ)
 				continue;
 			std::string pluginSlug = json_string_value(pluginSlugJ);
+			if (pluginSlug == "MomoIndustries")
+				pluginSlug = "SlopIndustries";
 
 			json_t* modelSlugJ = json_object_get(moduleJ, "model");
 			if (!modelSlugJ)
 				continue;
 			std::string modelSlug = json_string_value(modelSlugJ);
+			if (modelSlug == "StudioEngineer")
+				modelSlug = "SloppyStudioEngineer";
 
 			// Add to list
 			pluginModuleSlugs.insert(pluginSlug + "/" + modelSlug);

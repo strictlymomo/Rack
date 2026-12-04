@@ -63,6 +63,8 @@ std::list<std::string> recentPatchPaths;
 bool cableAutoRotate = true;
 std::vector<NVGcolor> cableColors;
 std::vector<std::string> cableLabels;
+std::string lockedCableColor;
+std::string agentCableColor;
 bool autoCheckUpdates = true;
 bool verifyHttpsCerts = true;
 bool showTipsOnLaunch = true;
@@ -115,6 +117,8 @@ void resetCables() {
 	};
 	cableLabels.clear();
 	cableLabels.resize(cableColors.size());
+	lockedCableColor = "#8b4ade";
+	agentCableColor = "#ffb437";
 }
 
 
@@ -225,6 +229,8 @@ json_t* toJson() {
 	json_object_set_new(rootJ, "cableLabels", cableLabelsJ);
 
 	json_object_set_new(rootJ, "cableAutoRotate", json_boolean(cableAutoRotate));
+	json_object_set_new(rootJ, "lockedCableColor", json_stringn(lockedCableColor.c_str(), lockedCableColor.size()));
+	json_object_set_new(rootJ, "agentCableColor", json_stringn(agentCableColor.c_str(), agentCableColor.size()));
 
 	json_object_set_new(rootJ, "autoCheckUpdates", json_boolean(autoCheckUpdates));
 
@@ -499,6 +505,12 @@ void fromJson(json_t* rootJ) {
 	json_t* cableAutoRotateJ = json_object_get(rootJ, "cableAutoRotate");
 	if (cableAutoRotateJ)
 		cableAutoRotate = json_boolean_value(cableAutoRotateJ);
+	json_t* lockedCableColorJ = json_object_get(rootJ, "lockedCableColor");
+	if (json_is_string(lockedCableColorJ))
+		lockedCableColor = json_string_value(lockedCableColorJ);
+	json_t* agentCableColorJ = json_object_get(rootJ, "agentCableColor");
+	if (json_is_string(agentCableColorJ))
+		agentCableColor = json_string_value(agentCableColorJ);
 
 	json_t* autoCheckUpdatesJ = json_object_get(rootJ, "autoCheckUpdates");
 	if (autoCheckUpdatesJ)

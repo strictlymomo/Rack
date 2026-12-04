@@ -1,0 +1,22 @@
+{
+  "slug": "SlopIndustries",
+  "name": "Slop Industries",
+  "version": "2.0.0",
+  "license": "proprietary",
+  "brand": "Slop Industries",
+  "author": "Slop Industries",
+  "modules": [
+    {
+      "slug": "SloppyStudioEngineer",
+      "name": "Sloppy Studio Engineer",
+      "description": "A studio engineer for the patch. It explains the signal and applies a new permutation.",
+      "tags": ["Utility"]
+    },
+    {
+      "slug": "CableList",
+      "name": "Cable List",
+      "description": "A table of each active cable. The rows follow the signal flow.",
+      "tags": ["Utility"]
+    }
+  ]
+}

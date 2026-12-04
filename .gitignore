@@ -20,9 +20,9 @@
 # Rack folders
 # Ignore other plugins in this tree. Keep the Studio Engineer source.
 /plugins/*
-!/plugins/MomoIndustries/
-/plugins/MomoIndustries/build/
-/plugins/MomoIndustries/dist/
+!/plugins/SlopIndustries/
+/plugins/SlopIndustries/build/
+/plugins/SlopIndustries/dist/
 /disabledplugins
 /patches
 /presets
