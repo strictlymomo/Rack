@@ -1,6 +1,7 @@
 RACK_DIR ?= $(abspath ../..)
 
 SOURCES += $(wildcard src/*.cpp)
+SOURCES += $(wildcard src/ui/*.cpp)
 
 include $(RACK_DIR)/plugin.mk
 
