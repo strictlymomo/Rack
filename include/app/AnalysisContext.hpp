@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include <app/common.hpp>
@@ -15,6 +16,13 @@ namespace app {
 struct ModuleWidget;
 
 
+/** One module queued for insertion as a prompt chip in Sloppy Studio Engineer. */
+struct ChatModuleRef {
+	int64_t id = -1;
+	std::string label;
+};
+
+
 /** Module ids for patch analysis. An empty list means the whole patch.
 The same list applies to every module.
 */
@@ -22,11 +30,18 @@ void setAnalysisContext(const std::vector<int64_t>& moduleIds);
 /** Returns ids that still exist in the engine. Removes missing ids. */
 std::vector<int64_t> getAnalysisContext();
 void clearAnalysisContext();
+void removeModuleFromAnalysisContext(int64_t moduleId);
 
-/** Sets the context from the current module selection. Returns the count. */
-int setAnalysisContextFromSelection();
-/** Sets the context to one module. A selected module uses the whole selection. */
-int setAnalysisContextFromModule(ModuleWidget* moduleWidget);
+/** Appends modules to the analysis context and queues prompt chips ("Add to Chat"). */
+int addModulesToChat(const std::vector<int64_t>& moduleIds);
+int addModuleToChat(ModuleWidget* moduleWidget);
+/** Adds the current selection to chat. */
+int addSelectionToChat();
+
+/** Returns and clears the queue of chips that Studio Engineer must insert. */
+std::vector<ChatModuleRef> takePendingChatModules();
+/** True when the user asked to reset chat context. Clears the latch. */
+bool takeChatResetRequest();
 
 bool isModuleInAnalysisContext(ModuleWidget* moduleWidget);
 bool isSelectionTheAnalysisContext();
@@ -35,12 +50,12 @@ int64_t getHoveredAnalysisModule();
 void clearHoveredAnalysisModule();
 
 /** Command+A selects all modules. Command+Shift+A clears the selection.
-The analysis context uses Command+Option+A, and Ctrl+Alt+A on Windows and Linux.
+Add to Chat uses Command+Option+A, and Ctrl+Alt+A on Windows and Linux.
 */
 int analysisContextKey();
 int analysisContextMods();
 
-/** Adds "Set as analysis context" to a module menu or the selection menu.
+/** Adds "Add to Chat" and "Reset chat context" to a module menu or the selection menu.
 Pass NULL to use the current selection.
 */
 void appendAnalysisContextMenu(ui::Menu* menu, ModuleWidget* moduleWidget);

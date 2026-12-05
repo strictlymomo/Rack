@@ -18,8 +18,11 @@ void SendButton::draw(const DrawArgs& args) {
 		return;
 	}
 	nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-	nvgFillColor(args.vg, enabled ? TEXT_TITLE : TEXT_MUTED);
-	nvgText(args.vg, box.size.x * 0.5f, box.size.y * 0.5f, "Send", NULL);
+	NVGcolor color = TEXT_MUTED;
+	if (enabled)
+		color = stopping ? TEXT_FAIL : TEXT_TITLE;
+	nvgFillColor(args.vg, color);
+	nvgText(args.vg, box.size.x * 0.5f, box.size.y * 0.5f, stopping ? "Stop" : "Send", NULL);
 	nvgRestore(args.vg);
 }
 
@@ -43,7 +46,14 @@ EngineerFace::EngineerFace() {
 	prompt = new PromptField;
 	prompt->placeholder = "Type a request.";
 	prompt->onSubmit = [this]() {
-		if (live && onSend)
+		if (!live)
+			return;
+		if (busy && *busy) {
+			if (onStop)
+				onStop();
+			return;
+		}
+		if (onSend)
 			onSend();
 	};
 	prompt->onEdit = [this](const std::string& value) {
@@ -54,7 +64,14 @@ EngineerFace::EngineerFace() {
 
 	sendButton = new SendButton;
 	sendButton->action = [this]() {
-		if (live && onSend)
+		if (!live)
+			return;
+		if (busy && *busy) {
+			if (onStop)
+				onStop();
+			return;
+		}
+		if (onSend)
 			onSend();
 	};
 	addChild(sendButton);
@@ -122,10 +139,14 @@ void EngineerFace::layoutHeader(NVGcontext* vg) {
 void EngineerFace::step() {
 	if (!live)
 		return;
-	if (prompt && promptText && APP->event && prompt != APP->event->selectedWidget && prompt->text != *promptText)
+	// Keep plain text in sync across faces. Never call setExternalText when chips exist.
+	if (prompt && promptText && APP->event && prompt != APP->event->selectedWidget
+		&& prompt->chips.empty() && prompt->requestText() != *promptText)
 		prompt->setExternalText(*promptText, false);
-	if (sendButton)
-		sendButton->enabled = !busy || !*busy;
+	if (sendButton) {
+		sendButton->stopping = busy && *busy;
+		sendButton->enabled = true;
+	}
 	if (transcript) {
 		transcript->lines = lines;
 		transcript->revision = revision;
@@ -133,18 +154,20 @@ void EngineerFace::step() {
 		transcript->onToggle = onToggle;
 	}
 	float w = std::max(40.f, box.size.x);
-	float h = std::max(HEADER_H + PROMPT_H + 20.f, box.size.y);
+	float promptW = std::max(20.f, w - 56.f);
+	promptAreaH = prompt ? std::max(PROMPT_H, prompt->preferredHeight(promptW)) : PROMPT_H;
+	float h = std::max(HEADER_H + promptAreaH + 20.f, box.size.y);
 	if (conversation) {
 		conversation->box.pos = Vec(0.f, HEADER_H);
-		conversation->box.size = Vec(w, std::max(20.f, h - HEADER_H - PROMPT_H));
+		conversation->box.size = Vec(w, std::max(20.f, h - HEADER_H - promptAreaH));
 	}
 	if (sendButton) {
-		sendButton->box.pos = Vec(w - 56.f, h - PROMPT_H);
-		sendButton->box.size = Vec(56.f, PROMPT_H);
+		sendButton->box.pos = Vec(w - 56.f, h - promptAreaH);
+		sendButton->box.size = Vec(56.f, promptAreaH);
 	}
 	if (prompt) {
-		prompt->box.pos = Vec(0.f, h - PROMPT_H);
-		prompt->box.size = Vec(std::max(20.f, w - 56.f), PROMPT_H);
+		prompt->box.pos = Vec(0.f, h - promptAreaH);
+		prompt->box.size = Vec(promptW, promptAreaH);
 	}
 	layoutHeader(APP->window ? APP->window->vg : NULL);
 	Widget::step();
@@ -206,8 +229,8 @@ void EngineerFace::drawHeader(NVGcontext* vg) {
 	nvgBeginPath(vg);
 	nvgMoveTo(vg, 0.f, HEADER_H - 0.5f);
 	nvgLineTo(vg, box.size.x, HEADER_H - 0.5f);
-	nvgMoveTo(vg, 0.f, box.size.y - PROMPT_H + 0.5f);
-	nvgLineTo(vg, box.size.x, box.size.y - PROMPT_H + 0.5f);
+	nvgMoveTo(vg, 0.f, box.size.y - promptAreaH + 0.5f);
+	nvgLineTo(vg, box.size.x, box.size.y - promptAreaH + 0.5f);
 	nvgStrokeColor(vg, rule);
 	nvgStrokeWidth(vg, 1.f);
 	nvgStroke(vg);

@@ -1,7 +1,16 @@
 RACK_DIR ?= $(abspath ../..)
 
+include $(RACK_DIR)/arch.mk
+
 SOURCES += $(wildcard src/*.cpp)
 SOURCES += $(wildcard src/ui/*.cpp)
+
+# PDFKit text extraction for SynthLibrary (Plan 5).
+ifdef ARCH_MAC
+SOURCES := $(filter-out src/PdfExtract.cpp,$(SOURCES))
+SOURCES += src/PdfExtract.mm
+LDFLAGS += -framework PDFKit -framework Foundation
+endif
 
 include $(RACK_DIR)/plugin.mk
 

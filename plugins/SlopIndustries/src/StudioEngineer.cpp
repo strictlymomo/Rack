@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <functional>
+#include <map>
 #include <cmath>
 #include <deque>
 #include <memory>
@@ -9,10 +11,13 @@
 
 #include <rack.hpp>
 #include <patch.hpp>
+#include <app/AnalysisContext.hpp>
 
 #include "Actions.hpp"
 #include "LlmClient.hpp"
 #include "Snapshot.hpp"
+#include "ToolRouter.hpp"
+#include "SynthLibrary.hpp"
 #include "StudioEngineerTypes.hpp"
 #include "ui/EngineerFace.hpp"
 #include "ui/Icons.hpp"
@@ -361,9 +366,17 @@ struct StudioEngineerWidget : ModuleWidget {
 		view->contextLine = &contextLine;
 		view->onSend = [this, view]() {
 			if (view->prompt)
-				promptText = view->prompt->text;
-			send();
+				promptText = view->prompt->requestText();
+			send(view->prompt);
 		};
+		view->onStop = [this]() {
+			stopRequest();
+		};
+		if (view->prompt) {
+			view->prompt->onChipRemoved = [this](int64_t moduleId) {
+				removeChipEverywhere(moduleId);
+			};
+		}
 		view->onMode = [this](bool permute) {
 			permuteMode = permute;
 		};
@@ -500,13 +513,104 @@ struct StudioEngineerWidget : ModuleWidget {
 			live->face->prompt->setExternalText("", true);
 	}
 
+	void forEachPrompt(std::function<void(PromptField*)> fn) {
+		if (face && face->prompt)
+			fn(face->prompt);
+		EngineerPanel* live = panel;
+		if (live && live->face && live->face->prompt && live->face->prompt != (face ? face->prompt : NULL))
+			fn(live->face->prompt);
+	}
+
+	void removeChipEverywhere(int64_t moduleId) {
+		forEachPrompt([&](PromptField* prompt) {
+			prompt->removeChipByModuleId(moduleId, false);
+		});
+		app::removeModuleFromAnalysisContext(moduleId);
+		contextCacheValid = false;
+	}
+
+	static std::string labelForModuleId(int64_t id) {
+		if (!APP->engine)
+			return string::f("module %lld", (long long) id);
+		engine::Module* module = APP->engine->getModule(id);
+		if (!module || !module->model)
+			return string::f("module %lld", (long long) id);
+		std::string name = module->model->name.empty() ? module->model->slug : module->model->name;
+		return name + " " + string::f("%lld", (long long) id);
+	}
+
+	void syncChatChips() {
+		// Browser previews also step ModuleWidgets. Only the live rack module owns chips.
+		if (!onRack())
+			return;
+
+		// Only insert newly queued chips. Do not rebuild from analysis context.
+		// Send clears the input chips while context stays set.
+		std::vector<app::ChatModuleRef> pending = app::takePendingChatModules();
+		if (pending.empty()) {
+			// Drop prompt chips for modules that no longer exist on the rack.
+			forEachPrompt([&](PromptField* prompt) {
+				for (int i = (int) prompt->chips.size() - 1; i >= 0; i--) {
+					int64_t id = prompt->chips[i].moduleId;
+					if (APP->engine && APP->engine->getModule(id))
+						continue;
+					prompt->removeChipAt(i, false);
+				}
+			});
+			return;
+		}
+
+		bool inserted = false;
+		forEachPrompt([&](PromptField* prompt) {
+			for (const app::ChatModuleRef& ref : pending) {
+				if (prompt->hasChip(ref.id))
+					continue;
+				bool focused = APP->event && prompt == APP->event->selectedWidget;
+				if (!focused)
+					prompt->cursor = prompt->selection = (int) prompt->text.size();
+				std::string label = ref.label.empty() ? labelForModuleId(ref.id) : ref.label;
+				prompt->insertChip(ref.id, label);
+				inserted = true;
+			}
+		});
+		if (inserted) {
+			PromptField* focus = NULL;
+			EngineerPanel* live = panel;
+			if (live && live->face && live->face->prompt)
+				focus = live->face->prompt;
+			else if (face && face->prompt)
+				focus = face->prompt;
+			if (focus && APP->event)
+				APP->event->setSelectedWidget(focus);
+			contextCacheValid = false;
+		}
+	}
+
+	void resetChatContext() {
+		// Clears chat transcript, prompt chips, and analysis context.
+		// Keeps Core/Notes role text and the LLM system prompts.
+		app::clearAnalysisContext();
+		app::clearHoveredAnalysisModule();
+		clearPrompts();
+		lines.clear();
+		contentRevision++;
+		layoutRevision++;
+		previousChange.clear();
+		contextCacheValid = false;
+		contextLine = "Context: the whole patch.";
+	}
+
 	void openPanel() {
 		if (panel || !APP->scene)
 			return;
 		EngineerPanel* live = new EngineerPanel;
 		bindFace(live->face);
-		if (live->face && live->face->prompt)
-			live->face->prompt->setExternalText(promptText, true);
+		if (live->face && live->face->prompt) {
+			if (face && face->prompt)
+				live->face->prompt->copyFrom(*face->prompt);
+			else
+				live->face->prompt->setExternalText(promptText, true);
+		}
 		math::Vec win = APP->scene->box.size;
 		float w = std::min(760.f, std::max(480.f, win.x - 48.f));
 		float h = std::min(640.f, std::max(360.f, win.y - 80.f));
@@ -587,6 +691,9 @@ struct StudioEngineerWidget : ModuleWidget {
 					colorMenu->addChild(item);
 				}
 			}));
+		}));
+		menu->addChild(createMenuItem("Reset chat context", "", [this]() {
+			resetChatContext();
 		}));
 	}
 
@@ -684,6 +791,66 @@ struct StudioEngineerWidget : ModuleWidget {
 				return;
 			}
 		}
+	}
+
+	void cancelChain() {
+		int index = lastChainIndex();
+		if (index < 0)
+			return;
+		ChatLine& line = lines[index];
+		markActiveSendDone(line);
+		for (int i = (int) line.steps.size() - 1; i >= 0; i--) {
+			if (line.steps[i].state == STEP_WAIT || line.steps[i].state == STEP_RUN) {
+				if (line.steps[i].kind == STEP_KIND_SEND && line.steps[i].state == STEP_OK)
+					continue;
+				if (line.steps[i].kind == STEP_KIND_SEND)
+					continue;
+				if (line.steps[i].detail.empty() && line.steps[i].fullDetail.empty())
+					line.steps.erase(line.steps.begin() + i);
+				else if (line.steps[i].state == STEP_RUN || line.steps[i].state == STEP_WAIT)
+					line.steps[i].state = STEP_FAIL;
+			}
+		}
+		ChainStep stopStep;
+		stopStep.state = STEP_FAIL;
+		stopStep.kind = STEP_KIND_ERROR;
+		stopStep.title = "The request was stopped.";
+		stopStep.detail = "The user stopped the request.";
+		stopStep.fullDetail = stopStep.detail;
+		stopStep.open = true;
+		line.steps.push_back(stopStep);
+		if (permuteRun.totalApplied > 0) {
+			ChainStep undoStep;
+			undoStep.state = STEP_OK;
+			undoStep.kind = STEP_KIND_UNDO;
+			undoStep.title = "Undo restores the previous patch.";
+			line.steps.push_back(undoStep);
+			line.summary = "Rack stopped after partial changes.";
+		}
+		else {
+			line.summary = "The request was stopped.";
+		}
+		line.summaryState = STEP_FAIL;
+		line.open = true;
+		contentRevision++;
+	}
+
+	void stopRequest() {
+		if (!busy && !(job && job->busy))
+			return;
+		if (job) {
+			std::lock_guard<std::mutex> lock(job->mutex);
+			job->cancelled = true;
+			job->continueNextRound = false;
+			job->roundExecuted = true;
+			job->busy = false;
+			job->events.clear();
+			job->cv.notify_all();
+		}
+		busy = false;
+		if (permuteRun.complex)
+			commitPermuteHistory();
+		cancelChain();
 	}
 
 	void failChain(const std::string& detail, bool sent) {
@@ -936,10 +1103,15 @@ struct StudioEngineerWidget : ModuleWidget {
 		contentRevision++;
 	}
 
-	void send() {
+	void send(PromptField* sourcePrompt = NULL) {
 		if (busy || !onRack())
 			return;
+		if (sourcePrompt)
+			promptText = sourcePrompt->requestText();
 		std::string request = string::trim(promptText);
+		std::string shown = sourcePrompt ? sourcePrompt->displayText() : request;
+		if (shown.empty())
+			shown = request;
 		bool permute = permuteMode;
 		ApiConfig api = resolveApiConfig();
 
@@ -947,13 +1119,13 @@ struct StudioEngineerWidget : ModuleWidget {
 		std::string userLine;
 		if (permute) {
 			thisVariation = variation;
-			if (request.empty())
+			if (request.empty() && shown.empty())
 				userLine = string::f("Permute the patch. Variation %d.", thisVariation);
 			else
-				userLine = request;
+				userLine = shown.empty() ? request : shown;
 		}
 		else {
-			userLine = request.empty() ? "Analyze the patch." : request;
+			userLine = (request.empty() && shown.empty()) ? "Analyze the patch." : (shown.empty() ? request : shown);
 		}
 
 		std::vector<int64_t> contextIds = getAnalysisContext();
@@ -979,6 +1151,19 @@ struct StudioEngineerWidget : ModuleWidget {
 
 		std::string snapshot = describeSnapshot(contextIds);
 		std::string userPrompt = snapshot;
+		std::string libraryBlock;
+		bool wantsLibrary = expectResearch || promptNeedsResearch(request);
+		if (wantsLibrary && !request.empty()) {
+			ToolResult lib = ToolRouter::shared().searchLibrary(request, 5);
+			libraryBlock = lib.text;
+			int chainIdx = lastChainIndex();
+			if (chainIdx >= 0) {
+				presentResearch(lines[chainIdx], libraryBlock, true);
+				contentRevision++;
+			}
+			if (!lib.libraryHits.empty())
+				userPrompt = "Local library excerpts:\n" + libraryBlock + "\n\n" + userPrompt;
+		}
 		if (permute) {
 			if (!request.empty())
 				userPrompt = "User request: " + request + "\n\n" + userPrompt;
@@ -1047,6 +1232,16 @@ struct StudioEngineerWidget : ModuleWidget {
 			std::lock_guard<std::mutex> lock(job->mutex);
 			busy = job->busy;
 			pending.swap(job->events);
+		}
+
+		bool wasCancelled = false;
+		{
+			std::lock_guard<std::mutex> lock(job->mutex);
+			wasCancelled = job->cancelled;
+		}
+		if (wasCancelled) {
+			busy = false;
+			return;
 		}
 
 		for (const JobEvent& ev : pending) {
@@ -1164,6 +1359,11 @@ struct StudioEngineerWidget : ModuleWidget {
 			INFO("Studio Engineer set the row span from the full rows in the rack viewport.");
 		}
 		applySavedSpan();
+		if (onRack()) {
+			if (app::takeChatResetRequest())
+				resetChatContext();
+			syncChatChips();
+		}
 		updateContextLine();
 		apiOk = resolveApiConfig().valid;
 		pollJob();

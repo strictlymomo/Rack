@@ -89,20 +89,29 @@ std::string activeNotesRolePrompt() {
 		engine::Module* module = APP->engine->getModule(id);
 		if (!module || !module->model || !module->model->plugin)
 			continue;
+		// Core/Notes text is the persistent "system" guidance for Sloppy Studio Engineer.
 		if (module->model->plugin->slug != "Core" || module->model->slug != "Notes")
 			continue;
-		// Reuse the saved Notes text as lightweight role or art-direction guidance for the agent.
-		json_t* rootJ = module->toJson();
-		if (!rootJ)
-			continue;
+		json_t* dataJ = module->dataToJson();
 		std::string text;
-		json_t* dataJ = json_object_get(rootJ, "data");
-		json_t* textJ = dataJ ? json_object_get(dataJ, "text") : NULL;
-		if (!textJ)
-			textJ = json_object_get(rootJ, "text");
-		if (json_is_string(textJ))
-			text = json_string_value(textJ);
-		json_decref(rootJ);
+		if (dataJ) {
+			json_t* textJ = json_object_get(dataJ, "text");
+			if (json_is_string(textJ))
+				text = json_string_value(textJ);
+			json_decref(dataJ);
+		}
+		if (text.empty()) {
+			json_t* rootJ = module->toJson();
+			if (rootJ) {
+				json_t* nested = json_object_get(rootJ, "data");
+				json_t* textJ = nested ? json_object_get(nested, "text") : NULL;
+				if (!textJ)
+					textJ = json_object_get(rootJ, "text");
+				if (json_is_string(textJ))
+					text = json_string_value(textJ);
+				json_decref(rootJ);
+			}
+		}
 		text = trimTemplateNotes(text);
 		if (text.empty())
 			continue;
@@ -758,6 +767,7 @@ std::string permuteSystemPrompt(bool wantsModules, bool wantsResearch, bool hasU
 	text += string::f(
 		"Every JSON object must have the keys explanation, actions, and done. "
 		"explanation is plain text in short sentences that explain this round. "
+		"When explanation names a module that exists in the patch, write it as Name (module ID), for example VCO (module 12). "
 		"In research and explanation, do not use contractions, do not use -ing verb forms, and use only these modals: can, will, must. "
 		"actions is an array of at most %d objects per round (up to %d total across all rounds). "
 		"done is a boolean: set done to false if you want to inspect newly added modules or continue wiring in the next round, and true when the patch is complete. "
@@ -820,7 +830,8 @@ std::string askSystemPrompt(bool hasUserRequest) {
 			"Trace the signal and modulation paths from sources through processors to audio or video outputs, highlight notable parameter settings, and point out interesting behaviors or potential issues (such as silent paths, missing triggers, unwired modules, or clipping). ";
 	}
 	text +=
-		"When describing the current patch, stick strictly to the modules, cables, parameters, and voltages present in the snapshot, and name each module you refer to. "
+		"When describing the current patch, stick strictly to the modules, cables, parameters, and voltages present in the snapshot. "
+		"When you refer to a module that exists in the patch, write it as Name (module ID), for example VCO (module 12). "
 		"When offering ideas, troubleshooting fixes, or creative directions, you can propose new connections, parameter adjustments, or modules from the installed module catalog, as long as you clearly label them as suggestions rather than current patch state. "
 		"Write in clear, natural plain text (short paragraphs or plain bullet lists when helpful; avoid heavy Markdown tables or unnecessary code fences). "
 		"Include a Mermaid diagram only if the user asks for one. "

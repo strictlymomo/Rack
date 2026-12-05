@@ -259,9 +259,9 @@ void Scene::onHoverKey(const HoverKeyEvent& e) {
 			e.consume(this);
 		}
 		// Command+A selects all modules. Command+Shift+A clears the selection.
-		// Command+Option+A (Ctrl+Alt+A) sets the analysis context.
+		// Command+Option+A (Ctrl+Alt+A) adds the selection to chat.
 		if (e.isKeyCommand(analysisContextKey(), analysisContextMods())) {
-			setAnalysisContextFromSelection();
+			addSelectionToChat();
 			e.consume(this);
 		}
 		if (e.isKeyCommand(GLFW_KEY_C, RACK_MOD_CTRL)) {

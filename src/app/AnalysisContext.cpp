@@ -8,6 +8,8 @@
 #include <context.hpp>
 #include <engine/Engine.hpp>
 #include <helpers.hpp>
+#include <plugin/Model.hpp>
+#include <string.hpp>
 #include <widget/event.hpp>
 #include <window/Window.hpp>
 
@@ -18,6 +20,8 @@ namespace app {
 
 static std::vector<int64_t> contextIds;
 static int64_t hoveredModuleId = -1;
+static std::vector<ChatModuleRef> pendingChatModules;
+static bool chatResetRequested = false;
 
 
 static bool sameIds(std::vector<int64_t> a, std::vector<int64_t> b) {
@@ -55,6 +59,36 @@ static std::vector<ModuleWidget*> selectedWidgets() {
 }
 
 
+static std::string moduleChatLabel(engine::Module* module) {
+	if (!module || !module->model)
+		return "module";
+	std::string name = module->model->name.empty() ? module->model->slug : module->model->name;
+	return name + " " + string::f("%lld", (long long) module->id);
+}
+
+
+static bool appendContextId(int64_t id) {
+	if (id < 0)
+		return false;
+	if (std::find(contextIds.begin(), contextIds.end(), id) != contextIds.end())
+		return false;
+	contextIds.push_back(id);
+	return true;
+}
+
+
+static void queueChatChip(int64_t id, const std::string& label) {
+	for (const ChatModuleRef& pending : pendingChatModules) {
+		if (pending.id == id)
+			return;
+	}
+	ChatModuleRef ref;
+	ref.id = id;
+	ref.label = label;
+	pendingChatModules.push_back(ref);
+}
+
+
 void setAnalysisContext(const std::vector<int64_t>& moduleIds) {
 	contextIds.clear();
 	for (int64_t id : moduleIds) {
@@ -85,27 +119,58 @@ void clearAnalysisContext() {
 }
 
 
-int setAnalysisContextFromSelection() {
-	std::vector<int64_t> ids = idsFromWidgets(selectedWidgets());
-	setAnalysisContext(ids);
-	return (int) ids.size();
+void removeModuleFromAnalysisContext(int64_t moduleId) {
+	contextIds.erase(std::remove(contextIds.begin(), contextIds.end(), moduleId), contextIds.end());
 }
 
 
-int setAnalysisContextFromModule(ModuleWidget* moduleWidget) {
-	if (!moduleWidget)
-		return setAnalysisContextFromSelection();
-	if (APP->scene && APP->scene->rack && APP->scene->rack->isSelected(moduleWidget))
-		return setAnalysisContextFromSelection();
-	engine::Module* module = moduleWidget->getModule();
-	if (!module) {
-		clearAnalysisContext();
+int addModulesToChat(const std::vector<int64_t>& moduleIds) {
+	if (!APP->engine)
 		return 0;
+	int added = 0;
+	for (int64_t id : moduleIds) {
+		engine::Module* module = APP->engine->getModule(id);
+		if (!module)
+			continue;
+		bool wasNew = appendContextId(id);
+		queueChatChip(id, moduleChatLabel(module));
+		if (wasNew)
+			added++;
 	}
+	return added;
+}
+
+
+int addModuleToChat(ModuleWidget* moduleWidget) {
+	if (!moduleWidget)
+		return addSelectionToChat();
+	if (APP->scene && APP->scene->rack && APP->scene->rack->isSelected(moduleWidget))
+		return addSelectionToChat();
+	engine::Module* module = moduleWidget->getModule();
+	if (!module)
+		return 0;
 	std::vector<int64_t> ids;
 	ids.push_back(module->id);
-	setAnalysisContext(ids);
-	return 1;
+	return addModulesToChat(ids);
+}
+
+
+int addSelectionToChat() {
+	return addModulesToChat(idsFromWidgets(selectedWidgets()));
+}
+
+
+std::vector<ChatModuleRef> takePendingChatModules() {
+	std::vector<ChatModuleRef> out;
+	out.swap(pendingChatModules);
+	return out;
+}
+
+
+bool takeChatResetRequest() {
+	bool out = chatResetRequested;
+	chatResetRequested = false;
+	return out;
 }
 
 
@@ -161,14 +226,20 @@ void appendAnalysisContextMenu(ui::Menu* menu, ModuleWidget* moduleWidget) {
 
 	WeakPtr<ModuleWidget> weakModule = moduleWidget;
 	bool useModule = moduleWidget != NULL;
-	menu->addChild(createMenuItem("Set as analysis context", right, [=]() {
+	menu->addChild(createMenuItem("Add to Chat", right, [=]() {
 		if (useModule) {
 			if (!weakModule)
 				return;
-			setAnalysisContextFromModule(weakModule);
+			addModuleToChat(weakModule);
 			return;
 		}
-		setAnalysisContextFromSelection();
+		addSelectionToChat();
+	}));
+	menu->addChild(createMenuItem("Reset chat context", "", [=]() {
+		clearAnalysisContext();
+		clearHoveredAnalysisModule();
+		pendingChatModules.clear();
+		chatResetRequested = true;
 	}));
 }
 

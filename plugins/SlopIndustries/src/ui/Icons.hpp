@@ -14,7 +14,7 @@ namespace studio_engineer {
 // Chain-of-thought summaries and step titles are mid gray. Secondary text is dimmer gray.
 constexpr float NOTES_FONT_SIZE = 12.f;
 constexpr float HEADER_H = 26.f;
-constexpr float PROMPT_H = 26.f;
+constexpr float PROMPT_H = 30.f;
 
 extern const NVGcolor TEXT_TITLE;
 extern const NVGcolor TEXT_DETAIL;

@@ -74,6 +74,24 @@ If `/tmp/rack-dev-supervisor.pid` is absent, run only the last command in this l
 Do not quit `/Applications/VCV Rack 2 Free.app`.
 This step closes the installed application.
 
+
+
+## Sloppy Studio Engineer synthesis library
+
+Sloppy Studio Engineer indexes local synthesis volumes for the `search_library` tool.
+
+Put `.txt`, `.md`, and `.pdf` files in:
+
+`~/Library/Application Support/Rack2-dev/library/`
+
+The plugin creates that folder on load when the folder is absent.
+PDF text is extracted on a worker thread with PDFKit.
+The extractor writes a sidecar `.slopcache` file keyed by file mtime and size.
+Later launches reuse the cache.
+
+Ask or Permute prompts that need research run a local library search.
+Matched excerpts appear in a Research step in the Chain of Thought.
+
 ### Other commands
 
 - `make debug` starts `./Rack -d` under lldb on macOS, or under gdb on Linux and Windows.

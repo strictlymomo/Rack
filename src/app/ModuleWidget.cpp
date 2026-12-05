@@ -399,7 +399,6 @@ void ModuleWidget::onButton(const ButtonEvent& e) {
 				// Toggle selection on Shift-click
 				if ((e.mods & RACK_MOD_MASK) == GLFW_MOD_SHIFT) {
 					APP->scene->rack->select(this, false);
-					app::setAnalysisContextFromSelection();
 					e.consume(NULL);
 					return;
 				}
@@ -430,7 +429,7 @@ void ModuleWidget::onButton(const ButtonEvent& e) {
 			// Toggle selection on Shift-click
 			if ((e.mods & RACK_MOD_MASK) == GLFW_MOD_SHIFT) {
 				APP->scene->rack->select(this, true);
-				app::setAnalysisContextFromSelection();
+				app::addSelectionToChat();
 				e.consume(NULL);
 				return;
 			}

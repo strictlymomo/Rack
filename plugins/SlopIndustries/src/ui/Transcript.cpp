@@ -30,15 +30,32 @@ static bool parseModuleRefAt(const std::string& text, size_t openPos, size_t* re
 		numberEnd++;
 	if (numberEnd == numberStart || numberEnd >= text.size() || text[numberEnd] != ')')
 		return false;
-	size_t start = openPos;
-	while (start > 0 && text[start - 1] != '\n')
-		start--;
-	if (start + 2 <= openPos && text.compare(start, 2, "- ") == 0)
-		start += 2;
-	*refStart = start;
-	*refEnd = numberEnd + 1;
 	*moduleId = std::strtoll(text.substr(numberStart, numberEnd - numberStart).c_str(), NULL, 10);
-	return *moduleId >= 0;
+	if (*moduleId < 0)
+		return false;
+	*refEnd = numberEnd + 1;
+
+	// Include the module name before "(module N)" so the chip covers Name (module N).
+	size_t start = openPos;
+	while (start > 0 && (text[start - 1] == ' ' || text[start - 1] == '\t'))
+		start--;
+	size_t nameEnd = start;
+	while (start > 0) {
+		unsigned char prev = (unsigned char) text[start - 1];
+		if (isTranscriptWordByte(prev) || prev == '-' || prev == '/') {
+			start--;
+			continue;
+		}
+		if (prev == ' ' && start > 1 && isTranscriptWordByte((unsigned char) text[start - 2])) {
+			start--;
+			continue;
+		}
+		break;
+	}
+	while (start < nameEnd && (text[start] == ' ' || text[start] == '\t'))
+		start++;
+	*refStart = (start < openPos) ? start : openPos;
+	return true;
 }
 
 
@@ -309,7 +326,7 @@ void Transcript::rebuildLayout(NVGcontext* vg, float width) {
 					x1 = row.x + nvgTextBounds(vg, 0.f, 0.f, base, plainText.c_str() + segEnd, NULL);
 				ModuleRefHit hit;
 				hit.moduleId = moduleId;
-				hit.box = math::Rect(math::Vec(x0, row.y - 1.f), math::Vec(std::max(3.f, x1 - x0), row.height));
+				hit.box = math::Rect(math::Vec(x0 - 1.f, row.y - 1.f), math::Vec(std::max(3.f, x1 - x0 + 2.f), row.height));
 				moduleRefHits.push_back(hit);
 			}
 			openPos = refEnd - 1;
@@ -636,36 +653,86 @@ void Transcript::draw(const DrawArgs& args) {
 		}
 	}
 
-	for (const ModuleRefHit& hit : moduleRefHits) {
-		bool hovered = hit.moduleId == hoveredModuleId;
-		NVGcolor tone = hovered ? TEXT_TITLE : TEXT_DETAIL;
-		if (hovered) {
-			NVGcolor fill = tone;
-			fill.a = 0.12f;
-			nvgBeginPath(args.vg);
-			nvgRoundedRect(args.vg, hit.box.pos.x - 1.f, hit.box.pos.y, hit.box.size.x + 2.f, hit.box.size.y - 1.f, 2.f);
-			nvgFillColor(args.vg, fill);
-			nvgFill(args.vg);
-		}
-		nvgBeginPath(args.vg);
-		nvgMoveTo(args.vg, hit.box.pos.x, hit.box.pos.y + hit.box.size.y - 1.f);
-		nvgLineTo(args.vg, hit.box.pos.x + hit.box.size.x, hit.box.pos.y + hit.box.size.y - 1.f);
-		nvgStrokeColor(args.vg, tone);
-		nvgStrokeWidth(args.vg, hovered ? 1.6f : 1.f);
-		nvgStroke(args.vg);
-	}
-
-	// Draw wrapped text rows.
+	// Draw wrapped text rows. Module refs render as inline blue chips.
 	nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
+	NVGcolor chipFill = nvgRGB(0x26, 0x4f, 0x78);
+	NVGcolor chipFillHover = nvgRGB(0x3a, 0x6f, 0x9e);
+	NVGcolor chipLabel = nvgRGB(0x9c, 0xdc, 0xfe);
 	for (const VisualRow& row : visualRows) {
 		if (row.textEnd <= row.textStart)
 			continue;
-		const char* start = plainText.c_str() + row.textStart;
-		const char* end = plainText.c_str() + row.textEnd;
-		nvgFillColor(args.vg, row.color);
-		nvgText(args.vg, row.x, row.y, start, end);
-		if (row.bold)
-			nvgText(args.vg, row.x + 0.7f, row.y, start, end);
+
+		struct Seg {
+			size_t a = 0;
+			size_t b = 0;
+			int64_t moduleId = -1;
+		};
+		std::vector<Seg> segs;
+
+		// Build char ranges for this row from module refs that overlap the row text.
+		std::vector<std::pair<size_t, size_t>> chipRanges;
+		std::vector<int64_t> chipIds;
+		for (size_t openPos = row.textStart; openPos < row.textEnd; openPos++) {
+			if (plainText[openPos] != '(')
+				continue;
+			size_t refStart = 0;
+			size_t refEnd = 0;
+			int64_t moduleId = -1;
+			if (!parseModuleRefAt(plainText, openPos, &refStart, &refEnd, &moduleId))
+				continue;
+			size_t a = std::max(refStart, row.textStart);
+			size_t b = std::min(refEnd, row.textEnd);
+			if (b > a) {
+				chipRanges.push_back({a, b});
+				chipIds.push_back(moduleId);
+			}
+			openPos = refEnd - 1;
+		}
+
+		size_t cursor = row.textStart;
+		auto flushPlain = [&](size_t a, size_t b) {
+			if (b <= a)
+				return;
+			Seg s;
+			s.a = a;
+			s.b = b;
+			s.moduleId = -1;
+			segs.push_back(s);
+		};
+		for (size_t i = 0; i < chipRanges.size(); i++) {
+			flushPlain(cursor, chipRanges[i].first);
+			Seg s;
+			s.a = chipRanges[i].first;
+			s.b = chipRanges[i].second;
+			s.moduleId = chipIds[i];
+			segs.push_back(s);
+			cursor = chipRanges[i].second;
+		}
+		flushPlain(cursor, row.textEnd);
+
+		float x = row.x;
+		const char* base = plainText.c_str();
+		for (const Seg& seg : segs) {
+			float w = nvgTextBounds(args.vg, 0.f, 0.f, base + seg.a, base + seg.b, NULL);
+			if (seg.moduleId >= 0) {
+				bool hovered = seg.moduleId == hoveredModuleId;
+				float h = std::max(14.f, row.height - 1.f);
+				float y = row.y - 1.f;
+				nvgBeginPath(args.vg);
+				nvgRoundedRect(args.vg, x - 1.f, y, w + 2.f, h, h * 0.45f);
+				nvgFillColor(args.vg, hovered ? chipFillHover : chipFill);
+				nvgFill(args.vg);
+				nvgFillColor(args.vg, chipLabel);
+				nvgText(args.vg, x, row.y, base + seg.a, base + seg.b);
+			}
+			else {
+				nvgFillColor(args.vg, row.color);
+				nvgText(args.vg, x, row.y, base + seg.a, base + seg.b);
+				if (row.bold)
+					nvgText(args.vg, x + 0.7f, row.y, base + seg.a, base + seg.b);
+			}
+			x += w;
+		}
 	}
 
 	nvgRestore(args.vg);

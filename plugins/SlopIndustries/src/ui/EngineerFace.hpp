@@ -7,6 +7,7 @@
 #include <rack.hpp>
 
 #include "../StudioEngineerTypes.hpp"
+#include "Icons.hpp"
 #include "PromptField.hpp"
 #include "Transcript.hpp"
 
@@ -16,6 +17,7 @@ namespace studio_engineer {
 struct SendButton : rack::widget::OpaqueWidget {
 	std::function<void()> action;
 	bool enabled = true;
+	bool stopping = false;
 
 	void draw(const DrawArgs& args) override;
 	void onButton(const ButtonEvent& e) override;
@@ -35,6 +37,7 @@ struct EngineerFace : rack::widget::Widget {
 	double* copiedUntil = NULL;
 	std::string* contextLine = NULL;
 	std::function<void()> onSend;
+	std::function<void()> onStop;
 	std::function<void(bool)> onMode;
 	std::function<void()> onCopy;
 	std::function<void()> onExport;
@@ -54,6 +57,7 @@ struct EngineerFace : rack::widget::Widget {
 	bool headerLayoutValid = false;
 	float cachedHeaderWidth = -1.f;
 	float cachedTitleW = 0.f;
+	float promptAreaH = PROMPT_H;
 	std::string cachedHeaderContext;
 
 	EngineerFace();
