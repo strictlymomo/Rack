@@ -4,6 +4,8 @@
 #include <cmath>
 #include <map>
 
+#include <logger.hpp>
+
 #include "LlmClient.hpp"
 #include "Resolve.hpp"
 #include "Snapshot.hpp"
@@ -12,6 +14,60 @@
 using namespace rack;
 
 namespace studio_engineer {
+
+const char* continueReasonTag(ContinueReason reason) {
+	switch (reason) {
+		case CONTINUE_ERROR: return "error";
+		case CONTINUE_UNWIRED: return "unwired";
+		case CONTINUE_PLAN: return "plan";
+		case CONTINUE_EMPTY: return "empty";
+		case CONTINUE_NONE:
+		default: return "none";
+	}
+}
+
+
+const char* permuteStopReasonTag(PermuteStopReason reason) {
+	switch (reason) {
+		case PERMUTE_STOP_MODEL_DONE: return "model_done";
+		case PERMUTE_STOP_ROUND_LIMIT: return "round_limit";
+		case PERMUTE_STOP_ACTION_BUDGET: return "action_budget";
+		case PERMUTE_STOP_CANCELLED: return "cancelled";
+		case PERMUTE_STOP_API_FAILED: return "api_failed";
+		case PERMUTE_STOP_NOT_ON_RACK: return "not_on_rack";
+		case PERMUTE_STOP_NONE:
+		default: return "none";
+	}
+}
+
+
+std::string formatPermuteStopSummary(PermuteStopReason reason, int roundsCompleted, int totalApplied, int totalFailures) {
+	std::string counts = string::f("%d round%s, %d action%s",
+		roundsCompleted, roundsCompleted == 1 ? "" : "s",
+		totalApplied, totalApplied == 1 ? "" : "s");
+	if (totalFailures > 0)
+		counts += string::f(", %d failure%s", totalFailures, totalFailures == 1 ? "" : "s");
+	switch (reason) {
+		case PERMUTE_STOP_MODEL_DONE:
+			return string::f("Permute finished: model set done=true (%s).", counts.c_str());
+		case PERMUTE_STOP_ROUND_LIMIT:
+			return string::f("Permute stopped: round limit %d/%d (%s).",
+				roundsCompleted, MAX_PERMUTE_ROUNDS, counts.c_str());
+		case PERMUTE_STOP_ACTION_BUDGET:
+			return string::f("Permute stopped: action budget %d/%d (%s).",
+				totalApplied, MAX_TOTAL_ACTIONS, counts.c_str());
+		case PERMUTE_STOP_CANCELLED:
+			return string::f("Permute stopped: user cancelled (%s).", counts.c_str());
+		case PERMUTE_STOP_API_FAILED:
+			return string::f("Permute stopped: API request failed (%s).", counts.c_str());
+		case PERMUTE_STOP_NOT_ON_RACK:
+			return string::f("Permute stopped: module left the rack (%s).", counts.c_str());
+		case PERMUTE_STOP_NONE:
+		default:
+			return string::f("Permute finished (%s).", counts.c_str());
+	}
+}
+
 
 static std::string normalizedHex(const NVGcolor& color) {
 	return string::lowercase(color::toHexString(color));
@@ -871,9 +927,19 @@ RoundResult executePermuteRound(const std::string& modelText, int roundNumber, P
 		pushRoundFail(result, "The response is not valid.", "Rack skips this response.", "JSON parse error: return strictly one JSON object with keys explanation, actions, and done.");
 		feedback += "ERROR: Your response was not a valid JSON object. Return strictly one JSON object with keys explanation, actions, and done (no extra text outside JSON).\n";
 		result.feedbackForModel = feedback;
-		result.shouldContinue = roundNumber < MAX_PERMUTE_ROUNDS;
+		result.wantedContinue = roundNumber < MAX_PERMUTE_ROUNDS;
+		result.shouldContinue = result.wantedContinue;
 		result.continueReason = CONTINUE_ERROR;
+		if (!result.shouldContinue) {
+			result.stopReason = (run.totalApplied >= MAX_TOTAL_ACTIONS)
+				? PERMUTE_STOP_ACTION_BUDGET
+				: PERMUTE_STOP_ROUND_LIMIT;
+		}
 		run.totalFailures++;
+		INFO("Permute round %d: done=false parse_error=1 applied=%d fail=%d continue=%s stop=%s",
+			roundNumber, run.totalApplied, result.failedCount,
+			continueReasonTag(result.continueReason),
+			permuteStopReasonTag(result.stopReason));
 		return result;
 	}
 	DEFER({json_decref(rootJ);});
@@ -899,9 +965,19 @@ RoundResult executePermuteRound(const std::string& modelText, int roundNumber, P
 		pushRoundFail(result, "The response has no actions.", "Rack skips this response.", "Missing or non-array actions field.");
 		feedback += "ERROR: Your JSON object must include an \"actions\" array.\n";
 		result.feedbackForModel = feedback;
-		result.shouldContinue = roundNumber < MAX_PERMUTE_ROUNDS && run.totalApplied < MAX_TOTAL_ACTIONS;
+		result.wantedContinue = roundNumber < MAX_PERMUTE_ROUNDS && run.totalApplied < MAX_TOTAL_ACTIONS;
+		result.shouldContinue = result.wantedContinue;
 		result.continueReason = CONTINUE_ERROR;
+		if (!result.shouldContinue) {
+			result.stopReason = (run.totalApplied >= MAX_TOTAL_ACTIONS)
+				? PERMUTE_STOP_ACTION_BUDGET
+				: PERMUTE_STOP_ROUND_LIMIT;
+		}
 		run.totalFailures++;
+		INFO("Permute round %d: done=false missing_actions=1 applied=%d fail=%d continue=%s stop=%s",
+			roundNumber, run.totalApplied, result.failedCount,
+			continueReasonTag(result.continueReason),
+			permuteStopReasonTag(result.stopReason));
 		return result;
 	}
 
@@ -969,31 +1045,60 @@ RoundResult executePermuteRound(const std::string& modelText, int roundNumber, P
 
 	run.totalFailures += result.failedCount;
 
-	bool canContinue = (roundNumber < MAX_PERMUTE_ROUNDS) && (run.totalApplied < MAX_TOTAL_ACTIONS);
-	if (canContinue) {
-		if (result.failedCount > 0) {
-			result.shouldContinue = true;
-			result.continueReason = CONTINUE_ERROR;
-			feedback += "\nNext step: fix every failed action using the exact moduleIds, port ids/names, and parameter ids/labels shown above, finish any remaining wiring or tuning, and set \"done\": true when finished.\n";
-		}
-		else if (result.hasUnwiredAddedModules) {
-			result.shouldContinue = true;
-			result.continueReason = CONTINUE_UNWIRED;
-			feedback += "\nNext step: connect the unwired newly added modules into the existing signal chain using their exact port ids/names above, tune their parameters meaningfully, and set \"done\": true when finished.\n";
-		}
-		else if (!result.modelDone) {
-			result.shouldContinue = true;
-			result.continueReason = CONTINUE_PLAN;
-			feedback += "\nNext step: continue your plan with the next actions and set \"done\": true when finished.\n";
-		}
-		else if (run.totalApplied == 0) {
-			result.shouldContinue = true;
-			result.continueReason = CONTINUE_EMPTY;
-			feedback += "\nZero changes took effect. Produce concrete addModule, addCable, removeCable, or setParam actions using exact IDs from the snapshot, and set \"done\": true when finished.\n";
+	bool wantsAnotherRound = false;
+	if (result.failedCount > 0) {
+		wantsAnotherRound = true;
+		result.continueReason = CONTINUE_ERROR;
+		feedback += "\nNext step: fix every failed action using the exact moduleIds, port ids/names, and parameter ids/labels shown above, finish any remaining wiring or tuning, and set \"done\": true when finished.\n";
+	}
+	else if (result.hasUnwiredAddedModules) {
+		wantsAnotherRound = true;
+		result.continueReason = CONTINUE_UNWIRED;
+		feedback += "\nNext step: connect the unwired newly added modules into the existing signal chain using their exact port ids/names above, tune their parameters meaningfully, and set \"done\": true when finished.\n";
+	}
+	else if (!result.modelDone) {
+		wantsAnotherRound = true;
+		result.continueReason = CONTINUE_PLAN;
+		feedback += "\nNext step: continue your plan with the next actions and set \"done\": true when finished.\n";
+	}
+	else if (result.appliedCount == 0 && run.totalApplied == 0) {
+		wantsAnotherRound = true;
+		result.continueReason = CONTINUE_EMPTY;
+		feedback += "\nZero changes took effect. Produce concrete addModule, addCable, removeCable, or setParam actions using exact IDs from the snapshot, and set \"done\": true when finished.\n";
+	}
+
+	result.wantedContinue = wantsAnotherRound;
+	bool underRoundLimit = roundNumber < MAX_PERMUTE_ROUNDS;
+	bool underActionBudget = run.totalApplied < MAX_TOTAL_ACTIONS;
+	bool canContinue = underRoundLimit && underActionBudget;
+	result.shouldContinue = wantsAnotherRound && canContinue;
+
+	if (!result.shouldContinue) {
+		if (wantsAnotherRound && !underRoundLimit)
+			result.stopReason = PERMUTE_STOP_ROUND_LIMIT;
+		else if (wantsAnotherRound && !underActionBudget)
+			result.stopReason = PERMUTE_STOP_ACTION_BUDGET;
+		else
+			result.stopReason = PERMUTE_STOP_MODEL_DONE;
+		if (wantsAnotherRound && !canContinue) {
+			feedback += string::f(
+				"\nStop: Rack hit the %s (%d/%d rounds, %d/%d actions). The model still wanted another round (%s).\n",
+				result.stopReason == PERMUTE_STOP_ACTION_BUDGET ? "action budget" : "round limit",
+				roundNumber, MAX_PERMUTE_ROUNDS,
+				run.totalApplied, MAX_TOTAL_ACTIONS,
+				continueReasonTag(result.continueReason));
 		}
 	}
 
 	result.feedbackForModel = feedback;
+	INFO("Permute round %d: done=%s applied=%d fail=%d continue=%s wanted=%s stop=%s",
+		roundNumber,
+		result.modelDone ? "true" : "false",
+		result.appliedCount,
+		result.failedCount,
+		result.shouldContinue ? continueReasonTag(result.continueReason) : "no",
+		result.wantedContinue ? continueReasonTag(result.continueReason) : "no",
+		permuteStopReasonTag(result.stopReason));
 	return result;
 }
 

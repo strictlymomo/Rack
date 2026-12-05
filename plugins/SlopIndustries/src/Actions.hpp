@@ -25,6 +25,10 @@ struct PermuteRunState {
 	bool expectResearch = false;
 	bool researchShown = false;
 	int64_t selfModuleId = -1;
+	PermuteStopReason stopReason = PERMUTE_STOP_NONE;
+	bool lastModelDone = true;
+	bool lastWantedContinue = false;
+	ContinueReason lastContinueReason = CONTINUE_NONE;
 
 	void reset() {
 		if (complex) {
@@ -41,6 +45,10 @@ struct PermuteRunState {
 		roundsCompleted = 0;
 		expectResearch = false;
 		researchShown = false;
+		stopReason = PERMUTE_STOP_NONE;
+		lastModelDone = true;
+		lastWantedContinue = false;
+		lastContinueReason = CONTINUE_NONE;
 	}
 };
 
@@ -62,7 +70,10 @@ struct RoundResult {
 	bool modelDone = true;
 	bool hasUnwiredAddedModules = false;
 	bool shouldContinue = false;
+	/** True when the round wants another pass even if a budget blocked it. */
+	bool wantedContinue = false;
 	ContinueReason continueReason = CONTINUE_NONE;
+	PermuteStopReason stopReason = PERMUTE_STOP_NONE;
 	int appliedCount = 0;
 	int failedCount = 0;
 	std::string research;

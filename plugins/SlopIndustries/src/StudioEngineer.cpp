@@ -12,6 +12,7 @@
 #include <rack.hpp>
 #include <patch.hpp>
 #include <app/AnalysisContext.hpp>
+#include <logger.hpp>
 
 #include "Actions.hpp"
 #include "LlmClient.hpp"
@@ -811,10 +812,16 @@ struct StudioEngineerWidget : ModuleWidget {
 					line.steps[i].state = STEP_FAIL;
 			}
 		}
+		permuteRun.stopReason = PERMUTE_STOP_CANCELLED;
+		std::string stopSummary = formatPermuteStopSummary(
+			permuteRun.stopReason, permuteRun.roundsCompleted, permuteRun.totalApplied, permuteRun.totalFailures);
+		INFO("Permute end: reason=%s rounds=%d applied=%d fail=%d",
+			permuteStopReasonTag(permuteRun.stopReason),
+			permuteRun.roundsCompleted, permuteRun.totalApplied, permuteRun.totalFailures);
 		ChainStep stopStep;
 		stopStep.state = STEP_FAIL;
 		stopStep.kind = STEP_KIND_ERROR;
-		stopStep.title = "The request was stopped.";
+		stopStep.title = stopSummary;
 		stopStep.detail = "The user stopped the request.";
 		stopStep.fullDetail = stopStep.detail;
 		stopStep.open = true;
@@ -825,11 +832,8 @@ struct StudioEngineerWidget : ModuleWidget {
 			undoStep.kind = STEP_KIND_UNDO;
 			undoStep.title = "Undo restores the previous patch.";
 			line.steps.push_back(undoStep);
-			line.summary = "Rack stopped after partial changes.";
 		}
-		else {
-			line.summary = "The request was stopped.";
-		}
+		line.summary = stopSummary;
 		line.summaryState = STEP_FAIL;
 		line.open = true;
 		contentRevision++;
@@ -883,17 +887,21 @@ struct StudioEngineerWidget : ModuleWidget {
 			failStep.open = true;
 			line.steps.push_back(failStep);
 		}
+		if (permuteRun.stopReason == PERMUTE_STOP_NONE)
+			permuteRun.stopReason = PERMUTE_STOP_API_FAILED;
+		std::string stopSummary = formatPermuteStopSummary(
+			permuteRun.stopReason, permuteRun.roundsCompleted, permuteRun.totalApplied, permuteRun.totalFailures);
+		INFO("Permute end: reason=%s rounds=%d applied=%d fail=%d",
+			permuteStopReasonTag(permuteRun.stopReason),
+			permuteRun.roundsCompleted, permuteRun.totalApplied, permuteRun.totalFailures);
 		if (permuteRun.totalApplied > 0) {
 			ChainStep undoStep;
 			undoStep.state = STEP_OK;
 			undoStep.kind = STEP_KIND_UNDO;
 			undoStep.title = "Undo restores the previous patch.";
 			line.steps.push_back(undoStep);
-			line.summary = "Rack stopped after partial changes.";
 		}
-		else {
-			line.summary = "The request failed.";
-		}
+		line.summary = stopSummary;
 		line.summaryState = STEP_FAIL;
 		line.open = true;
 		contentRevision++;
@@ -1081,23 +1089,60 @@ struct StudioEngineerWidget : ModuleWidget {
 		ChatLine& line = lines[index];
 		markActiveSendDone(line);
 
+		if (permuteRun.stopReason == PERMUTE_STOP_NONE) {
+			if (permuteRun.lastWantedContinue) {
+				if (permuteRun.roundsCompleted >= MAX_PERMUTE_ROUNDS)
+					permuteRun.stopReason = PERMUTE_STOP_ROUND_LIMIT;
+				else if (permuteRun.totalApplied >= MAX_TOTAL_ACTIONS)
+					permuteRun.stopReason = PERMUTE_STOP_ACTION_BUDGET;
+				else
+					permuteRun.stopReason = PERMUTE_STOP_MODEL_DONE;
+			}
+			else {
+				permuteRun.stopReason = PERMUTE_STOP_MODEL_DONE;
+			}
+		}
+
+		std::string stopSummary = formatPermuteStopSummary(
+			permuteRun.stopReason, permuteRun.roundsCompleted, permuteRun.totalApplied, permuteRun.totalFailures);
+		INFO("Permute end: reason=%s rounds=%d applied=%d fail=%d model_done=%s wanted_continue=%s",
+			permuteStopReasonTag(permuteRun.stopReason),
+			permuteRun.roundsCompleted, permuteRun.totalApplied, permuteRun.totalFailures,
+			permuteRun.lastModelDone ? "true" : "false",
+			permuteRun.lastWantedContinue ? continueReasonTag(permuteRun.lastContinueReason) : "no");
+
+		ChainStep stopStep;
+		bool limited = permuteRun.stopReason == PERMUTE_STOP_ROUND_LIMIT
+			|| permuteRun.stopReason == PERMUTE_STOP_ACTION_BUDGET;
+		stopStep.state = limited ? STEP_FAIL : STEP_OK;
+		stopStep.kind = limited ? STEP_KIND_ERROR : STEP_KIND_GENERIC;
+		stopStep.title = stopSummary;
+		stopStep.detail = string::f(
+			"done=%s\nwanted_continue=%s\nrounds=%d/%d\nactions=%d/%d\nfailures=%d",
+			permuteRun.lastModelDone ? "true" : "false",
+			permuteRun.lastWantedContinue ? continueReasonTag(permuteRun.lastContinueReason) : "no",
+			permuteRun.roundsCompleted, MAX_PERMUTE_ROUNDS,
+			permuteRun.totalApplied, MAX_TOTAL_ACTIONS,
+			permuteRun.totalFailures);
+		stopStep.fullDetail = stopStep.detail;
+		stopStep.open = true;
+		line.steps.push_back(stopStep);
+
 		if (permuteRun.totalApplied > 0) {
 			ChainStep undoStep;
 			undoStep.state = STEP_OK;
 			undoStep.kind = STEP_KIND_UNDO;
 			undoStep.title = "Undo restores the previous patch.";
 			line.steps.push_back(undoStep);
-			if (permuteRun.roundsCompleted > 1)
-				line.summary = string::f("Rack changed the patch in %d rounds.", permuteRun.roundsCompleted);
-			else
-				line.summary = "Rack changed the patch.";
-			line.summaryState = STEP_OK;
-			line.finalOutput = string::trim(permuteRun.combinedSummary) + "\n\n" + signalMermaid(permuteRun.contextIds, permuteRun.addedIds);
+			line.summary = stopSummary;
+			line.summaryState = limited ? STEP_FAIL : STEP_OK;
+			line.finalOutput = string::trim(permuteRun.combinedSummary) + "\n\n" + stopSummary + "\n\n"
+				+ signalMermaid(permuteRun.contextIds, permuteRun.addedIds);
 		}
 		else {
-			line.summary = "No action changed the patch.";
-			line.summaryState = permuteRun.totalFailures > 0 ? STEP_FAIL : STEP_OK;
-			line.finalOutput = "No action changed the patch.\n\n" + signalMermaid(permuteRun.contextIds, permuteRun.addedIds);
+			line.summary = stopSummary;
+			line.summaryState = (permuteRun.totalFailures > 0 || limited) ? STEP_FAIL : STEP_OK;
+			line.finalOutput = stopSummary + "\n\n" + signalMermaid(permuteRun.contextIds, permuteRun.addedIds);
 		}
 		line.open = true;
 		contentRevision++;
@@ -1250,11 +1295,17 @@ struct StudioEngineerWidget : ModuleWidget {
 					bool continueNext = false;
 					std::string nextFeedback;
 					if (!onRack()) {
+						permuteRun.stopReason = PERMUTE_STOP_NOT_ON_RACK;
 						commitPermuteHistory();
 						failChain("The module is not on the rack.", true);
 					}
 					else {
 						RoundResult round = executePermuteRound(redactKey(ev.text), ev.roundNumber, permuteRun);
+						permuteRun.lastModelDone = round.modelDone;
+						permuteRun.lastWantedContinue = round.wantedContinue;
+						permuteRun.lastContinueReason = round.continueReason;
+						if (round.stopReason != PERMUTE_STOP_NONE)
+							permuteRun.stopReason = round.stopReason;
 						recordRoundInChain(round);
 						continueNext = round.shouldContinue;
 						nextFeedback = round.feedbackForModel;
@@ -1269,8 +1320,10 @@ struct StudioEngineerWidget : ModuleWidget {
 					break;
 				}
 				case JobEventType::Failed: {
-					if (ev.permute)
+					if (ev.permute) {
+						permuteRun.stopReason = PERMUTE_STOP_API_FAILED;
 						commitPermuteHistory();
+					}
 					std::string err = redactKey(ev.text);
 					failChain(err.empty() ? "The request failed." : err, true);
 					break;

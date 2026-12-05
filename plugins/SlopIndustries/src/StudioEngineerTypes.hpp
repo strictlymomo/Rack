@@ -51,6 +51,22 @@ enum ContinueReason {
 };
 
 
+enum PermuteStopReason {
+	PERMUTE_STOP_NONE = 0,
+	PERMUTE_STOP_MODEL_DONE,
+	PERMUTE_STOP_ROUND_LIMIT,
+	PERMUTE_STOP_ACTION_BUDGET,
+	PERMUTE_STOP_CANCELLED,
+	PERMUTE_STOP_API_FAILED,
+	PERMUTE_STOP_NOT_ON_RACK
+};
+
+
+const char* continueReasonTag(ContinueReason reason);
+const char* permuteStopReasonTag(PermuteStopReason reason);
+std::string formatPermuteStopSummary(PermuteStopReason reason, int roundsCompleted, int totalApplied, int totalFailures);
+
+
 struct ChainStep {
 	StepState state = STEP_WAIT;
 	StepKind kind = STEP_KIND_GENERIC;
